@@ -1,6 +1,6 @@
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Body, Path, Query, Security
+from fastapi import APIRouter, Body, HTTPException, Path, Query, Security
 
 from ...context import ctx
 from ...dao import (
@@ -19,7 +19,10 @@ from ..models import (
     MergeChaptersPreviewResponse,
     MergeChaptersRequest,
     Paginated,
+    UpdateRequest,
 )
+from ...services.paraphraser import DEFAULT_SYSTEM_PROMPT, PROVIDER_PRESETS
+from .settings import ParaphraseSettingsUpdateRequest
 from ..security import ensure_admin, ensure_user
 
 # The root router
@@ -171,6 +174,108 @@ def clear_novel_merged_chapters(
 ) -> Dict[str, int]:
     deleted = ctx.merged_chapters.clear(novel_id)
     return {"deleted": deleted}
+
+
+@router.get(
+    "/{novel_id}/paraphrase-settings",
+    summary="Get effective AI Editor / Paraphrasing settings for a specific novel",
+)
+def get_novel_paraphrase_settings(
+    novel_id: str = Path(),
+    user: User = Security(ensure_user),
+) -> Dict[str, Any]:
+    ctx.novels.get(novel_id)
+    fresh_user = ctx.users.get(user.id)
+    return ctx.paraphraser.get_user_settings_public(fresh_user, novel_id=novel_id)
+
+
+@router.put(
+    "/{novel_id}/paraphrase-settings",
+    summary="Save per-novel AI Editor / Paraphrasing settings override",
+)
+def put_novel_paraphrase_settings(
+    novel_id: str = Path(),
+    user: User = Security(ensure_user),
+    body: ParaphraseSettingsUpdateRequest = Body(),
+) -> Dict[str, Any]:
+    ctx.novels.get(novel_id)
+    fresh_user = ctx.users.get(user.id)
+    current = ctx.paraphraser.get_user_settings_raw(fresh_user, novel_id=novel_id)
+
+    provider = body.provider or current["provider"]
+    if provider not in PROVIDER_PRESETS:
+        raise HTTPException(status_code=400, detail=f"Unknown LLM provider: {provider}")
+    preset = PROVIDER_PRESETS[provider]
+
+    models = dict(current["models"])
+    base_urls = dict(current["base_urls"])
+
+    if body.model is not None:
+        cleaned_model = body.model.strip()
+        if cleaned_model:
+            models[provider] = cleaned_model
+        else:
+            models.pop(provider, None)
+
+    if body.base_url is not None:
+        cleaned_url = body.base_url.strip().rstrip("/")
+        if cleaned_url:
+            base_urls[provider] = cleaned_url
+        else:
+            base_urls.pop(provider, None)
+
+    # API keys are always stored per-user (never on the shared novel row)
+    if body.clear_api_key or (body.api_key is not None and body.api_key.strip()):
+        user_raw = ctx.paraphraser.get_user_settings_raw(fresh_user)
+        user_keys = dict(user_raw["api_keys"])
+        if body.clear_api_key:
+            user_keys.pop(provider, None)
+        elif body.api_key is not None and body.api_key.strip():
+            user_keys[provider] = body.api_key.strip()
+        user_stored = dict((fresh_user.extra or {}).get("paraphrase_settings") or {})
+        user_stored["api_keys"] = user_keys
+        ctx.users.update(user.id, UpdateRequest(extra={"paraphrase_settings": user_stored}))
+        fresh_user = ctx.users.get(user.id)
+
+    system_prompt = (
+        body.system_prompt.strip()
+        if body.system_prompt is not None and body.system_prompt.strip()
+        else (DEFAULT_SYSTEM_PROMPT if body.system_prompt is not None else current["system_prompt"])
+    )
+
+    novel_override = {
+        "provider": provider,
+        "model": models.get(provider, preset.default_model),
+        "base_url": base_urls.get(provider, preset.default_base_url),
+        "models": models,
+        "base_urls": base_urls,
+        "system_prompt": system_prompt,
+        "temperature": (
+            float(body.temperature) if body.temperature is not None else current["temperature"]
+        ),
+        "max_chunk_chars": (
+            int(body.max_chunk_chars)
+            if body.max_chunk_chars is not None
+            else current["max_chunk_chars"]
+        ),
+    }
+
+    ctx.paraphraser.save_novel_settings(novel_id, novel_override)
+    return ctx.paraphraser.get_user_settings_public(fresh_user, novel_id=novel_id)
+
+
+@router.delete(
+    "/{novel_id}/paraphrase-settings",
+    summary="Reset a novel's AI Editor settings back to global defaults",
+)
+def reset_novel_paraphrase_settings(
+    novel_id: str = Path(),
+    user: User = Security(ensure_user),
+) -> Dict[str, Any]:
+    ctx.novels.get(novel_id)
+    ctx.paraphraser.save_novel_settings(novel_id, None)
+    fresh_user = ctx.users.get(user.id)
+    return ctx.paraphraser.get_user_settings_public(fresh_user, novel_id=novel_id)
 
 
 @router.get("/{novel_id}/artifacts", summary="Gets latest artifacts")

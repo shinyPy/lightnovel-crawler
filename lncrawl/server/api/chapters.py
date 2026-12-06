@@ -40,12 +40,12 @@ def paraphrase_merged_chapter(
     ),
 ) -> Job:
     fresh_user = ctx.users.get(user.id)
+    chapter = ctx.merged_chapters.get(merged_id)
     try:
-        ctx.paraphraser.resolve_provider_config(fresh_user)
+        ctx.paraphraser.resolve_provider_config(fresh_user, novel_id=chapter.novel_id)
     except ValueError as err:
         raise HTTPException(status_code=400, detail=str(err)) from err
 
-    chapter = ctx.merged_chapters.get(merged_id)
     if not chapter.is_available:
         raise HTTPException(status_code=400, detail="Merged chapter content is not available.")
 
@@ -158,12 +158,12 @@ def paraphrase_chapter(
     ),
 ) -> Job:
     fresh_user = ctx.users.get(user.id)
+    chapter = ctx.chapters.get(chapter_id)
     try:
-        ctx.paraphraser.resolve_provider_config(fresh_user)
+        ctx.paraphraser.resolve_provider_config(fresh_user, novel_id=chapter.novel_id)
     except ValueError as err:
         raise HTTPException(status_code=400, detail=str(err)) from err
 
-    chapter = ctx.chapters.get(chapter_id)
     if not language and not chapter.is_available:
         raise HTTPException(status_code=400, detail="Chapter content is not downloaded yet.")
 

@@ -11,7 +11,7 @@ from bs4 import BeautifulSoup
 import httpx
 
 from ..context import ctx
-from ..dao import Chapter, LanguageCode, MergedChapter, User
+from ..dao import Chapter, LanguageCode, MergedChapter, Novel, User
 from ..exceptions import AbortedException
 
 logger = logging.getLogger(__name__)
@@ -257,22 +257,68 @@ class ParaphraserService:
             for p in PROVIDER_PRESETS.values()
         ]
 
-    def get_user_settings_raw(self, user: User) -> Dict[str, Any]:
+    def _get_novel_override(self, novel_id: Optional[str]) -> Dict[str, Any]:
+        if not novel_id:
+            return {}
+        try:
+            novel = ctx.novels.get(novel_id)
+        except Exception:
+            return {}
+        raw = (novel.extra or {}).get("paraphrase_settings")
+        return dict(raw) if isinstance(raw, dict) else {}
+
+    def get_user_settings_raw(
+        self,
+        user: User,
+        novel_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         stored = dict((user.extra or {}).get("paraphrase_settings") or {})
-        provider = stored.get("provider") or DEFAULT_PROVIDER
+        override = self._get_novel_override(novel_id)
+        has_override = bool(override)
+
+        provider = override.get("provider") or stored.get("provider") or DEFAULT_PROVIDER
         if provider not in PROVIDER_PRESETS:
             provider = DEFAULT_PROVIDER
         preset = PROVIDER_PRESETS[provider]
 
-        models_by_provider: Dict[str, str] = dict(stored.get("models") or {})
-        base_urls_by_provider: Dict[str, str] = dict(stored.get("base_urls") or {})
+        models_by_provider: Dict[str, str] = {
+            **dict(stored.get("models") or {}),
+            **dict(override.get("models") or {}),
+        }
+        base_urls_by_provider: Dict[str, str] = {
+            **dict(stored.get("base_urls") or {}),
+            **dict(override.get("base_urls") or {}),
+        }
         api_keys: Dict[str, str] = dict(stored.get("api_keys") or {})
 
-        model = models_by_provider.get(provider) or stored.get("model") or preset.default_model
+        model = (
+            override.get("models", {}).get(provider)
+            or override.get("model")
+            or models_by_provider.get(provider)
+            or stored.get("model")
+            or preset.default_model
+        )
         base_url = (
-            base_urls_by_provider.get(provider)
+            override.get("base_urls", {}).get(provider)
+            or override.get("base_url")
+            or base_urls_by_provider.get(provider)
             or stored.get("base_url")
             or preset.default_base_url
+        )
+
+        system_prompt = (
+            override.get("system_prompt")
+            or stored.get("system_prompt")
+            or DEFAULT_SYSTEM_PROMPT
+        )
+        temperature = float(
+            override.get("temperature", stored.get("temperature", DEFAULT_TEMPERATURE))
+        )
+        max_chunk_chars = int(
+            override.get(
+                "max_chunk_chars",
+                stored.get("max_chunk_chars", DEFAULT_MAX_CHUNK_CHARS),
+            )
         )
 
         return {
@@ -282,13 +328,18 @@ class ParaphraserService:
             "models": models_by_provider,
             "base_urls": base_urls_by_provider,
             "api_keys": api_keys,
-            "system_prompt": stored.get("system_prompt") or DEFAULT_SYSTEM_PROMPT,
-            "temperature": float(stored.get("temperature", DEFAULT_TEMPERATURE)),
-            "max_chunk_chars": int(stored.get("max_chunk_chars", DEFAULT_MAX_CHUNK_CHARS)),
+            "system_prompt": system_prompt,
+            "temperature": temperature,
+            "max_chunk_chars": max_chunk_chars,
+            "has_override": has_override,
         }
 
-    def get_user_settings_public(self, user: User) -> Dict[str, Any]:
-        raw = self.get_user_settings_raw(user)
+    def get_user_settings_public(
+        self,
+        user: User,
+        novel_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        raw = self.get_user_settings_raw(user, novel_id=novel_id)
         api_keys: Dict[str, str] = raw["api_keys"]
         configured_keys: Dict[str, Dict[str, Any]] = {}
         for pid, preset in PROVIDER_PRESETS.items():
@@ -312,10 +363,34 @@ class ParaphraserService:
             "max_chunk_chars": raw["max_chunk_chars"],
             "configured_keys": configured_keys,
             "presets": self.get_presets(),
+            "has_override": raw["has_override"],
+            "novel_id": novel_id,
         }
 
-    def resolve_provider_config(self, user: User) -> Dict[str, Any]:
-        raw = self.get_user_settings_raw(user)
+    def save_novel_settings(
+        self,
+        novel_id: str,
+        override: Optional[Dict[str, Any]],
+    ) -> None:
+        with ctx.db.session() as sess:
+            novel = sess.get(Novel, novel_id)
+            if not novel:
+                raise ValueError("Novel not found")
+            extra = dict(novel.extra or {})
+            if override:
+                extra["paraphrase_settings"] = override
+            else:
+                extra.pop("paraphrase_settings", None)
+            novel.extra = extra
+            sess.add(novel)
+            sess.commit()
+
+    def resolve_provider_config(
+        self,
+        user: User,
+        novel_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        raw = self.get_user_settings_raw(user, novel_id=novel_id)
         provider = raw["provider"]
         preset = PROVIDER_PRESETS[provider]
         api_key = raw["api_keys"].get(provider, "").strip()
@@ -375,7 +450,7 @@ class ParaphraserService:
         if not source_html or not source_html.strip():
             raise ValueError("Chapter content is not downloaded yet.")
 
-        cfg = self.resolve_provider_config(user)
+        cfg = self.resolve_provider_config(user, novel_id=chapter.novel_id)
 
         # Resolve latest glossary terms before locking so the LLM sees the user's chosen names
         resolved_html = ctx.novels.apply_glossary(
@@ -441,7 +516,7 @@ class ParaphraserService:
         if not source_html or not source_html.strip():
             raise ValueError("Merged chapter content is empty.")
 
-        cfg = self.resolve_provider_config(user)
+        cfg = self.resolve_provider_config(user, novel_id=chapter.novel_id)
         resolved_html = ctx.novels.apply_glossary(
             chapter.novel_id,
             None,
