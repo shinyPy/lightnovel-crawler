@@ -22,6 +22,38 @@ class WtrLab(Crawler):
     can_login = True
     request_rate_limit = 1
 
+    _DEBRAND_TOKEN_RE = re.compile(
+        r'%\{(?:"([^"]*)":([^"}]+)|([^|{}%\x00-\x1f\x7f\u2028\u2029]+)\|([A-Za-z0-9+/=-]+))\}'
+    )
+
+    @staticmethod
+    def _decode_b64(encoded: str) -> Optional[str]:
+        if not encoded:
+            return None
+        normalized = encoded.replace("-", "+").replace("_", "/").rstrip("=")
+        if not re.fullmatch(r"[A-Za-z0-9+/]*", normalized) or len(normalized) % 4 == 1:
+            return None
+        padded = normalized + "=" * ((4 - len(normalized) % 4) % 4)
+        try:
+            return base64.b64decode(padded).decode("utf-8")
+        except Exception:
+            return None
+
+    @classmethod
+    def _resolve_debrand_tokens(cls, text: str) -> str:
+        if not text or "%{" not in text:
+            return text
+
+        def _replace(match: re.Match[str]) -> str:
+            if match.group(1) is not None:
+                safe, b64 = match.group(1), match.group(2)
+            else:
+                safe, b64 = match.group(3), match.group(4)
+            decoded = cls._decode_b64(b64)
+            return decoded if decoded is not None else safe
+
+        return cls._DEBRAND_TOKEN_RE.sub(_replace, text)
+
     def initialize(self) -> None:
         self.cleaner.whitelist_attributes.add("data-glossary-term")
 
@@ -78,13 +110,13 @@ class WtrLab(Crawler):
             data = novel["data"]
             meta = {
                 "Chapters": novel["chapter_count"],
-                "Author": data["author"],
+                "Author": self._resolve_debrand_tokens(data["author"]),
                 "Status": "Ongoing" if novel["status"] else "Completed",
             }
             url = f"{self.scraper.origin}en/serie-{novel['raw_id']}/{novel['slug']}"
             yield SearchResult(
                 url=url,
-                title=data["title"],
+                title=self._resolve_debrand_tokens(data["title"]),
                 info=" | ".join(f"{k}: {v}" for k, v in meta.items()),
             )
 
@@ -99,12 +131,19 @@ class WtrLab(Crawler):
 
         data = series_data["data"]
         raw = data.get("raw") or {}
+        raw_title = raw.get("title") or self._decode_b64(data.get("raw_title_b64") or "") or ""
         novel.cover_url = data.get("image") or ""
-        novel.title = data.get("title") or raw.get("title") or ""
-        novel.author = data.get("author") or raw.get("author") or ""
-        novel.synopsis = data.get("description") or raw.get("description") or ""
+        novel.title = self._resolve_debrand_tokens(data.get("title") or raw_title)
+        novel.author = self._resolve_debrand_tokens(data.get("author") or raw.get("author") or "")
+        novel.synopsis = self._resolve_debrand_tokens(
+            data.get("description") or raw.get("description") or ""
+        )
         if "tags" in page_props:
-            novel.tags = [tag["title"] for tag in page_props["tags"] if tag.get("title")]
+            novel.tags = [
+                self._resolve_debrand_tokens(tag["title"])
+                for tag in page_props["tags"]
+                if tag.get("title")
+            ]
 
         # self.language = query["locale"] # reports wrong language for raws
 
@@ -139,10 +178,11 @@ class WtrLab(Crawler):
             fail_fast=True,
         ):
             for item in page["chapters"]:
+                en_title = self._resolve_debrand_tokens(item.get("title") or "") or None
                 novel.add_chapter(
                     id=item["order"],
-                    title=item.get("title") or item["name"],
-                    en_title=item.get("title"),
+                    title=en_title or self._resolve_debrand_tokens(item["name"]),
+                    en_title=en_title,
                     order=item["order"],
                     language=locale,
                     translate=translate,
