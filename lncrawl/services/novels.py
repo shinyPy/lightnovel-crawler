@@ -3,7 +3,8 @@ import logging
 import re
 import shutil
 from threading import Lock
-from typing import Any, Dict, List, Optional, Union
+import time
+from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.parse import quote
 
 import httpx
@@ -34,9 +35,94 @@ _RE_HTML_TOKEN = re.compile(
 )
 _RE_ASCII_WORD = re.compile(r"[A-Za-z0-9_]")
 _RE_WTRLAB_RAW_ID = re.compile(r"/(?:novel/|serie-)(\d+)")
+_RE_WTRLAB_HASH_STRIP = re.compile(r"[.·\-?？。_]")
+_WTRLAB_INDEX_TTL = 1800.0  # 30 minutes
 logger = logging.getLogger(__name__)
 _glossary_locks: Dict[str, Lock] = {}
 _glossary_locks_guard = Lock()
+_wtrlab_terms_index_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_wtrlab_terms_index_guard = Lock()
+
+
+def _compute_wtrlab_term_hash(term: str) -> str:
+    return _RE_WTRLAB_HASH_STRIP.sub("", term or "")
+
+
+def _get_wtrlab_terms_index(raw_id: str) -> Dict[str, Any]:
+    """Fetch and cache WTR-Lab's glossary index for a novel.
+
+    Maps each normalized term hash to its owning WTR-Lab source_id(s) (e.g.
+    `id.generic.36` for shared fandom glossaries vs `id.raw.<raw_id>` for
+    novel-specific terms) plus any built-in alternative translations.
+    """
+    now = time.monotonic()
+    with _wtrlab_terms_index_guard:
+        cached = _wtrlab_terms_index_cache.get(raw_id)
+        if cached and now - cached[0] < _WTRLAB_INDEX_TTL:
+            return cached[1]
+
+    term_sources: Dict[str, List[str]] = {}
+    all_sources: List[str] = []
+    variants: Dict[str, List[str]] = {}
+
+    url = f"https://wtr-lab.com/api/v2/reader/terms/{quote(raw_id)}.json"
+    try:
+        resp = httpx.get(url, timeout=10.0)
+        if resp.status_code == 200:
+            payload = resp.json()
+            for g in payload.get("glossaries") or []:
+                if not isinstance(g, dict):
+                    continue
+                g_data = g.get("data") if isinstance(g.get("data"), dict) else {}
+                g_type = g_data.get("type") or (
+                    "generic"
+                    if g.get("id") is not None and g.get("raw_id") is None
+                    else "raw"
+                )
+                g_id = (
+                    g_data.get("id")
+                    if g_data.get("id") is not None
+                    else (g.get("id") if g.get("id") is not None else g.get("raw_id"))
+                )
+                if g_id is None:
+                    continue
+                source_id = f"id.{g_type}.{g_id}"
+                if source_id not in all_sources:
+                    all_sources.append(source_id)
+
+                for entry in g_data.get("terms") or []:
+                    if not isinstance(entry, list) or len(entry) < 2:
+                        continue
+                    en_list = entry[0] if isinstance(entry[0], list) else [entry[0]]
+                    zh = str(entry[1] or "").strip()
+                    if not zh:
+                        continue
+                    thash = _compute_wtrlab_term_hash(zh)
+                    if not thash:
+                        continue
+                    src_list = term_sources.setdefault(thash, [])
+                    if source_id not in src_list:
+                        # Prefer generic/fandom glossaries first when a term appears in both
+                        if g_type == "generic":
+                            src_list.insert(0, source_id)
+                        else:
+                            src_list.append(source_id)
+                    var_list = variants.setdefault(thash, [])
+                    for candidate in en_list:
+                        val = str(candidate or "").strip()
+                        if val and val not in var_list:
+                            var_list.append(val)
+    except Exception as err:
+        logger.warning("Failed to fetch WTR-Lab terms index for raw_id=%s: %s", raw_id, err)
+
+    index_data = {
+        "term_sources": term_sources,
+        "all_sources": all_sources,
+        "variants": variants,
+    }
+    with _wtrlab_terms_index_guard:
+        _wtrlab_terms_index_cache[raw_id] = (now, index_data)
+    return index_data
 
 
 def _glossary_lock(novel_id: str, language: str) -> Lock:
@@ -342,50 +428,84 @@ class NovelService:
             m = _RE_WTRLAB_RAW_ID.search(novel.url or "")
             if m:
                 raw_id = m.group(1)
-                source_id = f"id.raw.{raw_id}"
-                url = (
-                    f"https://wtr-lab.com/api/v2/term-preferences"
-                    f"?source_id={quote(source_id)}&hash={quote(raw_term)}&lang={quote(lang)}"
-                )
-                try:
-                    resp = httpx.get(url, timeout=8.0)
-                    if resp.status_code == 200:
-                        payload = resp.json()
-                        raw_items = payload.get("data") or []
-                        parsed: List[Dict[str, Any]] = []
-                        for item in raw_items:
-                            to_val = (item.get("to") or "").strip()
-                            if not to_val:
-                                continue
-                            parsed.append(
-                                {
-                                    "to": to_val,
-                                    "userCount": int(item.get("userCount") or 0),
-                                }
-                            )
-                        parsed.sort(key=lambda x: x["userCount"], reverse=True)
-                        options = parsed
+                term_hash = _compute_wtrlab_term_hash(raw_term) or raw_term
+                terms_index = _get_wtrlab_terms_index(raw_id)
 
-                        # Cache in NovelGlossary.extra["options_cache"]
-                        with _glossary_lock(novel_id, lang), ctx.db.session() as sess:
-                            row = sess.exec(
-                                sq.select(NovelGlossary)
-                                .where(
-                                    sq.col(NovelGlossary.novel_id) == novel_id,
-                                    sq.col(NovelGlossary.language) == lang,
+                candidate_sources: List[str] = []
+                for sid in terms_index["term_sources"].get(term_hash, []):
+                    if sid not in candidate_sources:
+                        candidate_sources.append(sid)
+                for sid in terms_index["all_sources"]:
+                    if sid not in candidate_sources:
+                        candidate_sources.append(sid)
+                default_raw_source = f"id.raw.{raw_id}"
+                if default_raw_source not in candidate_sources:
+                    candidate_sources.append(default_raw_source)
+
+                parsed: List[Dict[str, Any]] = []
+                seen_lower: set[str] = set()
+                fetched_ok = False
+
+                for source_id in candidate_sources:
+                    url = (
+                        f"https://wtr-lab.com/api/v2/term-preferences"
+                        f"?source_id={quote(source_id)}&hash={quote(term_hash)}&lang={quote(lang)}"
+                    )
+                    try:
+                        resp = httpx.get(url, timeout=8.0)
+                        if resp.status_code == 200:
+                            fetched_ok = True
+                            payload = resp.json()
+                            raw_items = payload.get("data") or []
+                            for item in raw_items:
+                                to_val = (item.get("to") or "").strip()
+                                if not to_val or to_val.lower() in seen_lower:
+                                    continue
+                                seen_lower.add(to_val.lower())
+                                parsed.append(
+                                    {
+                                        "to": to_val,
+                                        "userCount": int(item.get("userCount") or 0),
+                                    }
                                 )
-                                .limit(1)
-                            ).first()
-                            if row:
-                                extra = dict(row.extra or {})
-                                cache = dict(extra.get("options_cache") or {})
-                                cache[raw_term] = parsed
-                                extra["options_cache"] = cache
-                                row.extra = extra
-                                sess.add(row)
-                                sess.commit()
-                except Exception as err:
-                    logger.warning("Failed to fetch WTR-Lab term preferences for %r: %s", raw_term, err)
+                            if parsed:
+                                break
+                    except Exception as err:
+                        logger.warning(
+                            "Failed to fetch WTR-Lab term preferences for %r (%s): %s",
+                            raw_term,
+                            source_id,
+                            err,
+                        )
+
+                # Append any built-in variant translations from WTR-Lab's glossary JSON
+                for variant in terms_index["variants"].get(term_hash, []):
+                    if variant.lower() not in seen_lower:
+                        seen_lower.add(variant.lower())
+                        parsed.append({"to": variant, "userCount": 0})
+
+                if fetched_ok or parsed:
+                    parsed.sort(key=lambda x: x["userCount"], reverse=True)
+                    options = parsed
+
+                    # Cache in NovelGlossary.extra["options_cache"]
+                    with _glossary_lock(novel_id, lang), ctx.db.session() as sess:
+                        row = sess.exec(
+                            sq.select(NovelGlossary)
+                            .where(
+                                sq.col(NovelGlossary.novel_id) == novel_id,
+                                sq.col(NovelGlossary.language) == lang,
+                            )
+                            .limit(1)
+                        ).first()
+                        if row:
+                            extra = dict(row.extra or {})
+                            cache = dict(extra.get("options_cache") or {})
+                            cache[raw_term] = parsed
+                            extra["options_cache"] = cache
+                            row.extra = extra
+                            sess.add(row)
+                            sess.commit()
 
         return {
             "raw_term": raw_term,
