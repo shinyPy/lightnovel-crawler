@@ -97,16 +97,28 @@ def build_volume(volume: Volume) -> epub.EpubHtml:
     return item
 
 
-def build_chapter(chapter: Chapter, language: Optional[LanguageCode]) -> epub.EpubHtml:
+def build_chapter(
+    chapter: Chapter,
+    language: Optional[LanguageCode],
+    *,
+    use_paraphrased: bool = False,
+) -> epub.EpubHtml:
     text: str = ""
-    if language:
-        translated = ctx.chapters.get_chapter_translation(chapter, language)
-        if translated and translated.is_available:
-            text = ctx.files.load_text(translated.content_file)
-    elif chapter.is_available:
-        text = ctx.files.load_text(chapter.content_file)
+    if use_paraphrased:
+        paraphrased_path = Chapter.paraphrased_path(chapter.novel_id, chapter.serial, language)
+        if ctx.files.exists(paraphrased_path):
+            text = ctx.files.load_text(paraphrased_path)
+    if not text:
+        if language:
+            translated = ctx.chapters.get_chapter_translation(chapter, language)
+            if translated and translated.is_available:
+                text = ctx.files.load_text(translated.content_file)
+        elif chapter.is_available:
+            text = ctx.files.load_text(chapter.content_file)
     if not text:
         text = "<p><em>No content available</em></p>"
+    else:
+        text = ctx.novels.apply_glossary(chapter.novel_id, language, text, keep_tags=False)
 
     content = RE_WHITESPACE.sub(
         "",
@@ -210,11 +222,12 @@ def make_epub(working_dir: Path, artifact: Artifact, signal=Event(), **kwargs) -
         if signal.is_set():
             raise AbortedException()
 
+        use_paraphrased = bool((artifact.extra or {}).get("use_paraphrased", False))
         volume_contents = []
         for chapter in ctx.chapters.list(volume_id=volume.id, language=language):
             if not chapter.is_available:
                 continue
-            chapter_item = build_chapter(chapter, language)
+            chapter_item = build_chapter(chapter, language, use_paraphrased=use_paraphrased)
             volume_contents.append(chapter_item)
 
         if not volume_contents:

@@ -18,3 +18,15 @@ class ReadChapterResponse(BaseModel):
         default=None,
         description="Translator engine that produced the current translation (None if original)",
     )
+    has_paraphrased: bool = Field(
+        default=False,
+        description="Whether a paraphrased version of this chapter exists",
+    )
+    is_paraphrased: bool = Field(
+        default=False,
+        description="Whether the returned content is the paraphrased version",
+    )
+    paraphrase_job: Optional[Job] = Field(
+        default=None,
+        description="Active background paraphrase job for this chapter, if any",
+    )

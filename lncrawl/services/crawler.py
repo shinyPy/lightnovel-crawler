@@ -212,6 +212,7 @@ class CrawlerService:
             model.update(chapter.extra)
             crawler.download_chapter(model)
             crawler.format_chapter(model)
+            glossary = model.pop("glossary", None)
 
             body = model.body or ""
             if not model.success or not body:
@@ -228,6 +229,9 @@ class CrawlerService:
                 with ctx.db.session() as sess:
                     sess.merge(novel)
                     sess.commit()
+
+            if isinstance(glossary, dict) and glossary:
+                ctx.novels.seed_glossary(novel.id, novel.language or "en", glossary)
 
             # save chapter images
             ctx.images.sync(chapter, model.images)

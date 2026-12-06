@@ -160,6 +160,9 @@ class ChapterService:
             if not chapter:
                 return
             ctx.files.resolve(chapter.content_file).unlink(True)
+            ctx.files.resolve(Chapter.paraphrased_path(chapter.novel_id, chapter.serial)).unlink(
+                True
+            )
             sess.delete(chapter)
             sess.commit()
 
@@ -273,6 +276,7 @@ class ChapterService:
         *,
         auto_fetch: Optional[bool] = None,
         language: Optional[LanguageCode] = None,
+        version: Optional[str] = None,
     ) -> ReadChapterResponse:
         if auto_fetch is None:
             auto_fetch = ctx.tier.auto_fetch_enabled(user)
@@ -310,8 +314,23 @@ class ChapterService:
                 if not job or job.is_done:
                     job = translate_job
 
+        paraphrased_path = Chapter.paraphrased_path(chapter.novel_id, chapter.serial, language)
+        has_paraphrased = ctx.files.exists(paraphrased_path)
+        is_paraphrased = False
+        if version == "paraphrased" and has_paraphrased:
+            content = ctx.files.load_text(paraphrased_path)
+            is_paraphrased = True
+
+        paraphrase_job = ctx.jobs.get_chapter_paraphrase_job(user.id, chapter_id, language)
+
         word_count: Optional[int] = None
         if content:
+            content = ctx.novels.apply_glossary(
+                chapter.novel_id,
+                language,
+                content,
+                keep_tags=True,
+            )
             word_count = PageSoup.create(content).word_count()
 
         novel = ctx.novels.get(chapter.novel_id, language)
@@ -337,6 +356,9 @@ class ChapterService:
             language=language,
             word_count=word_count,
             translation_engine=translation_engine,
+            has_paraphrased=has_paraphrased,
+            is_paraphrased=is_paraphrased,
+            paraphrase_job=paraphrase_job,
             next_id=next_id,
             previous_id=previous_id,
         )

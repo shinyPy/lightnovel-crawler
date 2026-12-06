@@ -1,6 +1,6 @@
-from typing import List, Optional
+from typing import List, Literal, Optional
 
-from fastapi import APIRouter, Path, Query, Security
+from fastapi import APIRouter, HTTPException, Path, Query, Security
 
 from ...context import ctx
 from ...dao import ActivityType, Chapter, ChapterImage, Job, LanguageCode, User
@@ -46,6 +46,10 @@ def read_chapter(
         default=None,
         description="Fetch content automatically if not available",
     ),
+    version: Optional[Literal["original", "paraphrased"]] = Query(
+        default=None,
+        description="Which version of the chapter to return ('original' or 'paraphrased')",
+    ),
 ) -> ReadChapterResponse:
     ctx.activity.record(user.id, ActivityType.CHAPTER, chapter_id)
     if language:
@@ -55,6 +59,7 @@ def read_chapter(
         chapter_id,
         language=language,
         auto_fetch=auto_fetch,
+        version=version,
     )
 
 
@@ -62,8 +67,14 @@ def read_chapter(
 def fetch_chapter(
     user: User = Security(ensure_user),
     chapter_id: str = Path(),
+    force: bool = Query(
+        default=False,
+        description="Force creating a new fetch job to re-download the chapter from source",
+    ),
 ) -> Job:
     job = ctx.jobs.get_chapter_job(user.id, chapter_id)
+    if force and job and job.is_done:
+        job = None
     if not job:
         job = ctx.jobs.fetch_chapter(user, chapter_id)
     return job
@@ -83,3 +94,38 @@ def translate_chapter(
     if not job:
         job = ctx.jobs.translate_chapter(user, chapter_id, language)
     return job
+
+
+@router.post("/{chapter_id}/paraphrase", summary="Create a job to AI-paraphrase chapter content")
+def paraphrase_chapter(
+    user: User = Security(ensure_user),
+    chapter_id: str = Path(),
+    language: Optional[LanguageCode] = Query(
+        default=None,
+        description="Optional translated language code to paraphrase",
+    ),
+    force: bool = Query(
+        default=False,
+        description="Regenerate even if a paraphrased version already exists",
+    ),
+) -> Job:
+    fresh_user = ctx.users.get(user.id)
+    try:
+        ctx.paraphraser.resolve_provider_config(fresh_user)
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
+
+    chapter = ctx.chapters.get(chapter_id)
+    if not language and not chapter.is_available:
+        raise HTTPException(status_code=400, detail="Chapter content is not downloaded yet.")
+
+    existing = ctx.jobs.get_chapter_paraphrase_job(user.id, chapter_id, language)
+    if existing:
+        return existing
+
+    return ctx.jobs.paraphrase_chapter(
+        fresh_user,
+        chapter_id,
+        language=language,
+        force=force,
+    )

@@ -36,6 +36,15 @@ class Chapter(BaseTable, table=True):
         """Content file path, addressable without loading the row."""
         return f"novels/{novel_id}/chapters/{serial:06}.zst"
 
+    @staticmethod
+    def paraphrased_path(
+        novel_id: str, serial: int, language: Optional[str] = None
+    ) -> str:
+        """Paraphrased content file path, stored separately from the original."""
+        if language:
+            return f"novels/{novel_id}/chapters/{serial:06}.{language}.paraphrased.zst"
+        return f"novels/{novel_id}/chapters/{serial:06}.paraphrased.zst"
+
     @computed_field  # type: ignore[misc]
     @property
     def content_file(self) -> str:
@@ -47,6 +56,12 @@ class Chapter(BaseTable, table=True):
     def is_available(self) -> bool:
         """Content file is available"""
         return ctx.files.exists(self.content_file)
+
+    @computed_field  # type: ignore[misc]
+    @property
+    def has_paraphrased(self) -> bool:
+        """Paraphrased content file is available"""
+        return ctx.files.exists(Chapter.paraphrased_path(self.novel_id, self.serial))
 
 
 class ChapterTranslation(BaseTable, table=True):

@@ -122,6 +122,12 @@ class __AppContext__:
         return ChapterService()
 
     @cached_property
+    def paraphraser(self):
+        from .services.paraphraser import ParaphraserService
+
+        return ParaphraserService()
+
+    @cached_property
     def images(self):
         from .services.images import ChapterImageService
 

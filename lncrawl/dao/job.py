@@ -202,4 +202,15 @@ class Job(BaseTable, table=True):
             ids = self.extra.get("chapter_ids") or []
             return f"Translate {novel_title}{len(ids)} Chapters{language}"
 
+        if self.type == JobType.CHAPTER_PARAPHRASE:
+            chapter_serial = self.extra.get("chapter_serial")
+            if chapter_serial:
+                return f"Paraphrase {novel_title}Chapter {chapter_serial}"
+            else:
+                return f"Paraphrase {novel_title}Chapter"
+
+        if self.type == JobType.CHAPTER_PARAPHRASE_BATCH:
+            ids = self.extra.get("chapter_ids") or []
+            return f"Paraphrase {novel_title}{len(ids)} Chapters"
+
         return f"Job {self.id}"

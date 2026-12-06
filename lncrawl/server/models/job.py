@@ -31,6 +31,10 @@ class MakeArtifactsRequest(BaseModel):
         description="Volume serial number to build a single-volume artifact; "
         "omit to build the whole novel",
     )
+    use_paraphrased: bool = Field(
+        default=False,
+        description="Use AI-paraphrased chapter content when available",
+    )
 
 
 class TranslateNovelsRequest(BaseModel):
@@ -47,6 +51,12 @@ class TranslateVolumesRequest(BaseModel):
 class TranslateChaptersRequest(BaseModel):
     chapters: List[str] = Field(description="List of chapter ids to translate")
     language: LanguageCode = Field(description="Target language code")
+
+
+class ParaphraseChaptersRequest(BaseModel):
+    chapters: List[str] = Field(description="List of chapter ids to paraphrase")
+    language: Optional[LanguageCode] = Field(default=None, description="Target language code")
+    force: bool = Field(default=False, description="Regenerate even if already paraphrased")
 
 
 class FetchMissingChaptersRequest(BaseModel):

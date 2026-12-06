@@ -21,6 +21,7 @@ class ArtifactHandler(BaseHandler):
 
         language = self.job.extra.get("language")
         volume = self.job.extra.get("volume")
+        use_paraphrased = bool(self.job.extra.get("use_paraphrased", False))
 
         if format not in _ALL_OUTPUT_FORMATS:
             raise HandlerException(f"Invalid format: {format}")
@@ -50,6 +51,7 @@ class ArtifactHandler(BaseHandler):
             epub=epub,
             language=language,
             volume=volume,
+            use_paraphrased=use_paraphrased,
             signal=self.signal,
         )
         if not artifact.is_available:

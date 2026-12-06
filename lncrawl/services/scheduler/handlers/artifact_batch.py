@@ -58,5 +58,6 @@ class ArtifactBatchHandler(BatchHandler):
             depends_on=epub_job_id,
             language=self.job.extra.get("language"),
             volume=self.job.extra.get("volume"),
+            use_paraphrased=bool(self.job.extra.get("use_paraphrased", False)),
             novel_title=self.job.extra.get("novel_title"),
         )

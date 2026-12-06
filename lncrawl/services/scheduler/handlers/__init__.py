@@ -7,6 +7,8 @@ from .artifact import ArtifactHandler
 from .artifact_batch import ArtifactBatchHandler
 from .chapter import ChapterHandler
 from .chapter_batch import ChapterBatchHandler
+from .chapter_paraphrase import ChapterParaphraseHandler
+from .chapter_paraphrase_batch import ChapterParaphraseBatchHandler
 from .chapter_translation import ChapterTranslationHandler
 from .chapter_translation_batch import ChapterTranslationBatchHandler
 from .fetch_latest import FetchLatestHandler
@@ -40,6 +42,8 @@ _HANDLER_REGISTRY: List[Type[BaseHandler]] = [
     ChapterBatchHandler,
     ChapterTranslationHandler,
     ChapterTranslationBatchHandler,
+    ChapterParaphraseHandler,
+    ChapterParaphraseBatchHandler,
     ImageHandler,
     ImageBatchHandler,
     ArtifactHandler,

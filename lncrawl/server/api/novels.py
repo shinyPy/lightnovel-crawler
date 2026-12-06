@@ -1,4 +1,4 @@
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Body, Path, Query, Security
 
@@ -124,6 +124,18 @@ def get_novel_glossaries(
     language: Optional[LanguageCode] = Query(default=None),
 ) -> Dict[str, Dict[str, str]]:
     return ctx.novels.list_glossaries(novel_id, language)
+
+
+@router.get(
+    "/{novel_id}/glossary/options",
+    summary="Gets community-voted translation options for a glossary term",
+)
+def get_novel_glossary_term_options(
+    novel_id: str = Path(),
+    term: str = Query(description="Raw source term (e.g. '李林')"),
+    language: Optional[LanguageCode] = Query(default=None),
+) -> Dict[str, Any]:
+    return ctx.novels.get_glossary_term_options(novel_id, term, language)
 
 
 @router.put("/{novel_id}/glossary", summary="Replaces the translation glossary of a language")

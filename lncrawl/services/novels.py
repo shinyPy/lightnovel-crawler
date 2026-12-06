@@ -1,6 +1,12 @@
+import html
+import logging
+import re
 import shutil
-from typing import Any, Dict, List, Optional
+from threading import Lock
+from typing import Any, Dict, List, Optional, Union
+from urllib.parse import quote
 
+import httpx
 import sqlmodel as sq
 
 from ..context import ctx
@@ -17,6 +23,30 @@ from ..dao import (
 )
 from ..exceptions import ServerErrors
 from ..server.models import Paginated
+
+_RE_GLOSSARY_SPAN = re.compile(
+    r'<span\s+data-glossary-term="([^"]*)">(.*?)</span>',
+    re.DOTALL,
+)
+_RE_HTML_TOKEN = re.compile(
+    r'(<span\s+data-glossary-term="[^"]*">.*?</span>|<[^>]+>)',
+    re.DOTALL,
+)
+_RE_ASCII_WORD = re.compile(r"[A-Za-z0-9_]")
+_RE_WTRLAB_RAW_ID = re.compile(r"/(?:novel/|serie-)(\d+)")
+logger = logging.getLogger(__name__)
+_glossary_locks: Dict[str, Lock] = {}
+_glossary_locks_guard = Lock()
+
+
+def _glossary_lock(novel_id: str, language: str) -> Lock:
+    key = f"{novel_id}:{language}"
+    with _glossary_locks_guard:
+        lock = _glossary_locks.get(key)
+        if lock is None:
+            lock = Lock()
+            _glossary_locks[key] = lock
+        return lock
 
 
 class NovelService:
@@ -214,6 +244,266 @@ class NovelService:
                 )
             sess.commit()
         return cleaned
+
+    def seed_glossary(
+        self,
+        novel_id: str,
+        language: Union[LanguageCode, str],
+        terms: Dict[str, str],
+    ) -> None:
+        """Add missing glossary terms for a novel without overwriting existing entries."""
+        lang = language.value if isinstance(language, LanguageCode) else (language or "en")
+        cleaned = {
+            key.strip(): value.strip()
+            for key, value in terms.items()
+            if isinstance(key, str) and isinstance(value, str) and key.strip() and value.strip()
+        }
+        if not cleaned:
+            return
+        with _glossary_lock(novel_id, lang), ctx.db.session() as sess:
+            row = sess.exec(
+                sq.select(NovelGlossary)
+                .where(
+                    sq.col(NovelGlossary.novel_id) == novel_id,
+                    sq.col(NovelGlossary.language) == lang,
+                )
+                .limit(1)
+            ).first()
+            if row:
+                merged = dict(row.terms)
+                extra = dict(row.extra or {})
+                defaults = dict(extra.get("defaults") or {})
+                changed = False
+                for key, value in cleaned.items():
+                    if key not in merged:
+                        merged[key] = value
+                        changed = True
+                    if key not in defaults:
+                        defaults[key] = value
+                        changed = True
+                if not changed:
+                    return
+                row.terms = merged
+                extra["defaults"] = defaults
+                row.extra = extra
+                sess.add(row)
+            else:
+                sess.add(
+                    NovelGlossary(
+                        novel_id=novel_id,
+                        language=lang,
+                        terms=cleaned,
+                        extra={"defaults": dict(cleaned)},
+                    )
+                )
+            sess.commit()
+
+    def get_glossary_term_options(
+        self,
+        novel_id: str,
+        raw_term: str,
+        language: Union[LanguageCode, str, None] = None,
+    ) -> Dict[str, Any]:
+        """Fetch community-voted term options (e.g. from WTR-Lab) for a glossary term."""
+        raw_term = raw_term.strip()
+        if not raw_term:
+            return {
+                "raw_term": "",
+                "default_term": None,
+                "current_term": None,
+                "options": [],
+            }
+
+        novel = self.get(novel_id)
+        lang = language.value if isinstance(language, LanguageCode) else (language or novel.language or "en")
+
+        default_term: Optional[str] = None
+        current_term: Optional[str] = None
+        cached_options: List[Dict[str, Any]] = []
+
+        with ctx.db.session() as sess:
+            row = sess.exec(
+                sq.select(NovelGlossary)
+                .where(
+                    sq.col(NovelGlossary.novel_id) == novel_id,
+                    sq.col(NovelGlossary.language) == lang,
+                )
+                .limit(1)
+            ).first()
+            if row:
+                current_term = (row.terms or {}).get(raw_term)
+                extra = row.extra or {}
+                default_term = (extra.get("defaults") or {}).get(raw_term) or current_term
+                cached_options = list((extra.get("options_cache") or {}).get(raw_term) or [])
+
+        options: List[Dict[str, Any]] = cached_options
+
+        if novel.domain == "wtr-lab.com":
+            m = _RE_WTRLAB_RAW_ID.search(novel.url or "")
+            if m:
+                raw_id = m.group(1)
+                source_id = f"id.raw.{raw_id}"
+                url = (
+                    f"https://wtr-lab.com/api/v2/term-preferences"
+                    f"?source_id={quote(source_id)}&hash={quote(raw_term)}&lang={quote(lang)}"
+                )
+                try:
+                    resp = httpx.get(url, timeout=8.0)
+                    if resp.status_code == 200:
+                        payload = resp.json()
+                        raw_items = payload.get("data") or []
+                        parsed: List[Dict[str, Any]] = []
+                        for item in raw_items:
+                            to_val = (item.get("to") or "").strip()
+                            if not to_val:
+                                continue
+                            parsed.append(
+                                {
+                                    "to": to_val,
+                                    "userCount": int(item.get("userCount") or 0),
+                                }
+                            )
+                        parsed.sort(key=lambda x: x["userCount"], reverse=True)
+                        options = parsed
+
+                        # Cache in NovelGlossary.extra["options_cache"]
+                        with _glossary_lock(novel_id, lang), ctx.db.session() as sess:
+                            row = sess.exec(
+                                sq.select(NovelGlossary)
+                                .where(
+                                    sq.col(NovelGlossary.novel_id) == novel_id,
+                                    sq.col(NovelGlossary.language) == lang,
+                                )
+                                .limit(1)
+                            ).first()
+                            if row:
+                                extra = dict(row.extra or {})
+                                cache = dict(extra.get("options_cache") or {})
+                                cache[raw_term] = parsed
+                                extra["options_cache"] = cache
+                                row.extra = extra
+                                sess.add(row)
+                                sess.commit()
+                except Exception as err:
+                    logger.warning("Failed to fetch WTR-Lab term preferences for %r: %s", raw_term, err)
+
+        return {
+            "raw_term": raw_term,
+            "default_term": default_term,
+            "current_term": current_term,
+            "options": options,
+        }
+
+    def apply_glossary(
+        self,
+        novel_id: str,
+        language: Union[LanguageCode, str, None],
+        content: str,
+        *,
+        keep_tags: bool = False,
+    ) -> str:
+        """Resolve `data-glossary-term` spans and plain-text custom glossary rules."""
+        if not content:
+            return content
+
+        lang = language.value if isinstance(language, LanguageCode) else (language or "")
+        terms: Dict[str, str] = {}
+        with ctx.db.session() as sess:
+            if not lang:
+                novel = sess.get(Novel, novel_id)
+                lang = novel.language if novel and novel.language else ""
+            stmt = sq.select(NovelGlossary).where(sq.col(NovelGlossary.novel_id) == novel_id)
+            if lang:
+                stmt = stmt.where(sq.col(NovelGlossary.language) == lang)
+            row = sess.exec(stmt.limit(1)).first()
+            if not row and lang:
+                # Fall back to any glossary row for this novel if language wasn't matched.
+                row = sess.exec(
+                    sq.select(NovelGlossary)
+                    .where(sq.col(NovelGlossary.novel_id) == novel_id)
+                    .limit(1)
+                ).first()
+            if row:
+                terms = row.terms
+
+        has_spans = "data-glossary-term" in content
+        if not has_spans and not terms:
+            return content
+
+        # Pass 1: resolve existing <span data-glossary-term="..."> tags
+        if has_spans:
+            def _replace_span(match: re.Match[str]) -> str:
+                raw_term = html.unescape(match.group(1))
+                fallback = html.unescape(match.group(2))
+                chosen = terms.get(raw_term, fallback)
+                if keep_tags:
+                    return (
+                        f'<span data-glossary-term="{html.escape(raw_term, quote=True)}">'
+                        f"{html.escape(chosen)}</span>"
+                    )
+                return html.escape(chosen)
+
+            content = _RE_GLOSSARY_SPAN.sub(_replace_span, content)
+
+        # Pass 2: apply custom plain-text glossary rules outside HTML tags and existing spans
+        plain_rules = {
+            src: dst
+            for src, dst in terms.items()
+            if isinstance(src, str) and isinstance(dst, str) and src and dst and src != dst
+        }
+        if not plain_rules:
+            return content
+
+        # Longest terms first so multi-word phrases match before single words
+        ordered_keys = sorted(plain_rules.keys(), key=len, reverse=True)
+        pattern_parts: List[str] = []
+        for key in ordered_keys:
+            escaped = re.escape(key)
+            prefix = r"\b" if _RE_ASCII_WORD.match(key[0]) else ""
+            suffix = r"\b" if _RE_ASCII_WORD.match(key[-1]) else ""
+            pattern_parts.append(f"{prefix}{escaped}{suffix}")
+
+        combined_re = re.compile("|".join(pattern_parts))
+
+        def _replace_plain(match: re.Match[str]) -> str:
+            src = match.group(0)
+            dst = plain_rules.get(src)
+            if not dst:
+                return src
+            if keep_tags:
+                return (
+                    f'<span data-glossary-term="{html.escape(src, quote=True)}">'
+                    f"{html.escape(dst)}</span>"
+                )
+            return html.escape(dst)
+
+        # Split so we never modify inside HTML tags or existing glossary spans
+        segments = _RE_HTML_TOKEN.split(content)
+        out: List[str] = []
+        for idx, seg in enumerate(segments):
+            if not seg:
+                continue
+            if idx % 2 == 1:
+                # Matched an HTML tag or an existing <span data-glossary-term="...">...</span>
+                out.append(seg)
+            else:
+                unescaped = html.unescape(seg)
+                if combined_re.search(unescaped):
+                    # Replace on plain text while preserving HTML escaping for untouched text
+                    rebuilt: List[str] = []
+                    last = 0
+                    for m in combined_re.finditer(unescaped):
+                        if m.start() > last:
+                            rebuilt.append(html.escape(unescaped[last : m.start()]))
+                        rebuilt.append(_replace_plain(m))
+                        last = m.end()
+                    if last < len(unescaped):
+                        rebuilt.append(html.escape(unescaped[last:]))
+                    out.append("".join(rebuilt))
+                else:
+                    out.append(seg)
+
+        return "".join(out)
 
     def delete(self, novel_id: str, language: Optional[LanguageCode] = None) -> bool:
         if language:

@@ -68,6 +68,7 @@ class BinderService:
         epub: Optional[Artifact] = None,
         language: Optional[LanguageCode] = None,
         volume: Optional[int] = None,
+        use_paraphrased: bool = False,
         signal=Event(),
     ) -> Artifact:
         make = archive_maker[format]
@@ -79,6 +80,8 @@ class BinderService:
             file_name += f".Vol_{volume:03}"
         if language:
             file_name += f".{language}"
+        if use_paraphrased:
+            file_name += ".paraphrased"
         file_name += f".{format}"
         if format in requires_zip:
             file_name += ".zip"
@@ -91,6 +94,7 @@ class BinderService:
             language=language,
             volume=volume,
             file_name=file_name,
+            extra={"use_paraphrased": True} if use_paraphrased else {},
         )
 
         working_dir = ctx.config.app.app_dir / "tmp" / artifact.id

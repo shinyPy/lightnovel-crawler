@@ -6,7 +6,7 @@ from threading import Event
 import zipfile
 
 from ...context import ctx
-from ...dao import Artifact, LanguageCode
+from ...dao import Artifact, Chapter, LanguageCode
 from ...exceptions import AbortedException
 
 logger = logging.getLogger(__name__)
@@ -40,14 +40,24 @@ def make_json(working_dir: Path, artifact: Artifact, signal=Event(), **kwargs) -
                 vol_data["chapters"].append(chap_data)
 
                 content: str = ""
-                if language:
-                    translation = ctx.chapters.get_chapter_translation(chapter, language)
-                    if translation and translation.is_available:
-                        content = ctx.files.load_text(translation.content_file)
-                elif chapter.is_available:
-                    content = ctx.files.load_text(chapter.content_file)
+                if (artifact.extra or {}).get("use_paraphrased"):
+                    paraphrased_path = Chapter.paraphrased_path(
+                        chapter.novel_id, chapter.serial, language
+                    )
+                    if ctx.files.exists(paraphrased_path):
+                        content = ctx.files.load_text(paraphrased_path)
+                if not content:
+                    if language:
+                        translation = ctx.chapters.get_chapter_translation(chapter, language)
+                        if translation and translation.is_available:
+                            content = ctx.files.load_text(translation.content_file)
+                    elif chapter.is_available:
+                        content = ctx.files.load_text(chapter.content_file)
 
                 if content:
+                    content = ctx.novels.apply_glossary(
+                        artifact.novel_id, language, content, keep_tags=False
+                    )
                     content_data = dict(**chap_data, content=content)
                     content_json = json.dumps(content_data, indent=2, ensure_ascii=False)
                     chapter_file = f"{volume.serial:03}/{chapter.serial:05}.json"

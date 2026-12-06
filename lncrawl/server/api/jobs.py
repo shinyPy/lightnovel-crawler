@@ -1,6 +1,6 @@
 from typing import Optional
 
-from fastapi import APIRouter, Body, Path, Query, Security
+from fastapi import APIRouter, Body, HTTPException, Path, Query, Security
 
 from ...context import ctx
 from ...dao import Job, JobPriority, JobStatus, JobType, User
@@ -14,6 +14,7 @@ from ..models import (
     FetchVolumesRequest,
     MakeArtifactsRequest,
     Paginated,
+    ParaphraseChaptersRequest,
     SearchSourceRequest,
     TranslateChaptersRequest,
     TranslateNovelsRequest,
@@ -172,6 +173,7 @@ def make_artifacts(
         *formats,
         language=body.language,
         volume=body.volume,
+        use_paraphrased=body.use_paraphrased,
     )
 
 
@@ -254,6 +256,35 @@ def translate_chapters(
     if len(chapters) == 1:
         return ctx.jobs.translate_chapter(user, chapters[0], body.language)
     return ctx.jobs.translate_many_chapters(user, *chapters, language=body.language)
+
+
+@router.post("/create/paraphrase-chapters", summary="Create a job to AI-paraphrase chapter contents")
+def paraphrase_chapters(
+    user: User = Security(ensure_user),
+    body: ParaphraseChaptersRequest = Body(),
+) -> Job:
+    fresh_user = ctx.users.get(user.id)
+    try:
+        ctx.paraphraser.resolve_provider_config(fresh_user)
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
+
+    chapters = list(dict.fromkeys(body.chapters))
+    if not chapters:
+        raise ServerErrors.no_chapters_to_download
+    if len(chapters) == 1:
+        return ctx.jobs.paraphrase_chapter(
+            fresh_user,
+            chapters[0],
+            language=body.language,
+            force=body.force,
+        )
+    return ctx.jobs.paraphrase_many_chapters(
+        fresh_user,
+        *chapters,
+        language=body.language,
+        force=body.force,
+    )
 
 
 @router.post("/create/search-sources", summary="Create a job to search novels in available sources")

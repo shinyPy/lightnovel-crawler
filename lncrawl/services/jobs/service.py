@@ -149,6 +149,7 @@ class JobService:
                     sq.col(Job.parent_job_id).is_(None),
                     Job.extra["chapter_id"].as_string() == chapter_id,
                 )
+                .order_by(sq.desc(Job.created_at))
                 .limit(1)
             ).first()
 
@@ -167,6 +168,25 @@ class JobService:
                 )
                 .limit(1)
             ).first()
+
+    def get_chapter_paraphrase_job(
+        self,
+        user_id: str,
+        chapter_id: str,
+        language: Optional[LanguageCode] = None,
+    ) -> Optional[Job]:
+        with ctx.db.session() as sess:
+            stmt = sq.select(Job).where(
+                Job.user_id == user_id,
+                Job.type == JobType.CHAPTER_PARAPHRASE,
+                sq.col(Job.is_done).is_(False),
+                Job.extra["chapter_id"].as_string() == chapter_id,
+            )
+            if language:
+                stmt = stmt.where(Job.extra["language"].as_string() == language)
+            else:
+                stmt = stmt.where(Job.extra["language"].as_string().is_(None))
+            return sess.exec(stmt.order_by(sq.desc(Job.created_at)).limit(1)).first()
 
     def get_root(self, job_id: str) -> Optional[Job]:
         with ctx.db.session() as sess:
@@ -385,6 +405,67 @@ class JobService:
             type=JobType.CHAPTER_TRANSLATION_BATCH,
         )
 
+    def paraphrase_chapter(
+        self,
+        user: User,
+        chapter_id: str,
+        *,
+        language: Optional[LanguageCode] = None,
+        force: bool = False,
+        parent_id: Optional[str] = None,
+        depends_on: Optional[str] = None,
+        **data: Any,
+    ) -> Job:
+        chapter = ctx.chapters.get(chapter_id)
+        data.update(
+            {
+                "chapter_id": chapter_id,
+                "chapter_serial": chapter.serial,
+                "language": language,
+                "force": force,
+            }
+        )
+        if not data.get("novel_title"):
+            novel = ctx.novels.get(chapter.novel_id)
+            data.update(
+                {
+                    "novel_id": novel.id,
+                    "novel_title": novel.title,
+                }
+            )
+        return self._create(
+            user=user,
+            data=data,
+            parent_id=parent_id,
+            depends_on=depends_on,
+            type=JobType.CHAPTER_PARAPHRASE,
+        )
+
+    def paraphrase_many_chapters(
+        self,
+        user: User,
+        *chapter_ids: str,
+        language: Optional[LanguageCode] = None,
+        force: bool = False,
+        parent_id: Optional[str] = None,
+        depends_on: Optional[str] = None,
+        **data: Any,
+    ) -> Job:
+        data.update(
+            {
+                "chapter_ids": list(chapter_ids),
+                "language": language,
+                "force": force,
+            }
+        )
+        return self._create(
+            user=user,
+            data=data,
+            parent_id=parent_id,
+            depends_on=depends_on,
+            type=JobType.CHAPTER_PARAPHRASE_BATCH,
+        )
+
     def translate_novel(
         self,
         user: User,
@@ -548,6 +629,7 @@ class JobService:
         depends_on: Optional[str] = None,
         language: Optional[LanguageCode] = None,
         volume: Optional[int] = None,
+        use_paraphrased: bool = False,
         **data: Any,
     ) -> Job:
         data.update(
@@ -556,6 +638,7 @@ class JobService:
                 "format": format,
                 "language": language,
                 "volume": volume,
+                "use_paraphrased": use_paraphrased,
             }
         )
         if not data.get("novel_title"):
@@ -582,6 +665,7 @@ class JobService:
         depends_on: Optional[str] = None,
         language: Optional[LanguageCode] = None,
         volume: Optional[int] = None,
+        use_paraphrased: bool = False,
         **data: Any,
     ) -> Job:
         data.update(
@@ -590,6 +674,7 @@ class JobService:
                 "formats": formats,
                 "language": language,
                 "volume": volume,
+                "use_paraphrased": use_paraphrased,
             }
         )
         if not data.get("novel_title"):
