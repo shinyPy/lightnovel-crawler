@@ -16,6 +16,24 @@ class ChapterParaphraseHandler(BaseHandler):
         raw_lang = self.job.extra.get("language")
         language = LanguageCode(raw_lang) if raw_lang else None
         force = bool(self.job.extra.get("force", False))
+        is_merged = bool(self.job.extra.get("is_merged", False))
+
+        if is_merged:
+            merged = ctx.merged_chapters.get(chapter_id)
+            if not merged.is_available:
+                raise HandlerException("Merged chapter content is not available")
+            if not self.job.is_running:
+                self._set_running()
+            try:
+                ctx.paraphraser.paraphrase_merged_chapter(
+                    user=self.user,
+                    chapter=merged,
+                    force=force,
+                    signal=self.signal,
+                )
+            except ValueError as err:
+                raise HandlerException(str(err)) from err
+            return
 
         chapter = ctx.chapters.get(chapter_id)
         if not language and not chapter.is_available:

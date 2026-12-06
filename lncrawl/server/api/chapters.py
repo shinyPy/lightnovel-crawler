@@ -5,11 +5,59 @@ from fastapi import APIRouter, HTTPException, Path, Query, Security
 from ...context import ctx
 from ...dao import ActivityType, Chapter, ChapterImage, Job, LanguageCode, User
 from ...exceptions import ServerErrors
-from ..models import ReadChapterResponse
+from ..models import ReadChapterResponse, ReadMergedChapterResponse
 from ..security import ensure_user
 
 # The root router
 router = APIRouter()
+
+
+@router.get(
+    "/merged/{merged_id}/read",
+    summary="Get merged chapter content for reading",
+)
+def read_merged_chapter(
+    merged_id: str = Path(),
+    user: User = Security(ensure_user),
+    version: Optional[Literal["original", "paraphrased"]] = Query(
+        default=None,
+        description="Which version of the merged chapter to return ('original' or 'paraphrased')",
+    ),
+) -> ReadMergedChapterResponse:
+    return ctx.merged_chapters.read(user, merged_id, version=version)
+
+
+@router.post(
+    "/merged/{merged_id}/paraphrase",
+    summary="Create a job to AI-paraphrase a merged chapter",
+)
+def paraphrase_merged_chapter(
+    user: User = Security(ensure_user),
+    merged_id: str = Path(),
+    force: bool = Query(
+        default=False,
+        description="Regenerate even if a paraphrased version already exists",
+    ),
+) -> Job:
+    fresh_user = ctx.users.get(user.id)
+    try:
+        ctx.paraphraser.resolve_provider_config(fresh_user)
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
+
+    chapter = ctx.merged_chapters.get(merged_id)
+    if not chapter.is_available:
+        raise HTTPException(status_code=400, detail="Merged chapter content is not available.")
+
+    existing = ctx.jobs.get_chapter_paraphrase_job(user.id, merged_id, None)
+    if existing:
+        return existing
+
+    return ctx.jobs.paraphrase_merged_chapter(
+        fresh_user,
+        merged_id,
+        force=force,
+    )
 
 
 @router.get("/{chapter_id}", summary="Returns a chapter details")

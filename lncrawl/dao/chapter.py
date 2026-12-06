@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import Any, Dict, List, Optional
 
 from pydantic import computed_field
 import sqlmodel as sa
@@ -88,3 +88,62 @@ class ChapterTranslation(BaseTable, table=True):
     def is_available(self) -> bool:
         """Translation content file is available"""
         return ctx.files.exists(self.content_file)
+
+
+class MergedChapter(BaseTable, table=True):
+    __tablename__ = "merged_chapters"  # type: ignore
+    __table_args__ = (
+        sa.UniqueConstraint("novel_id", "serial"),
+        sa.Index("ix_merged_chapter_novel_id", "novel_id"),
+        sa.Index("ix_merged_chapter_novel_serial", "novel_id", "serial"),
+    )
+
+    novel_id: str = sa.Field(foreign_key="novels.id", ondelete="CASCADE")
+    serial: int = sa.Field(description="Logical serial number of the merged chapter")
+    title: str = sa.Field(description="Detected title of the merged chapter")
+    source_start_serial: int = sa.Field(description="First raw section serial included")
+    source_end_serial: int = sa.Field(description="Last raw section serial included")
+    source_spans: List[Dict[str, Any]] = sa.Field(
+        default=[],
+        sa_type=sa.JSON,
+        description="Provenance spans mapping back to raw sections",
+    )
+    stitched_seams: int = sa.Field(
+        default=0,
+        description="Number of mid-sentence/mid-paragraph seams healed across raw sections",
+    )
+    word_count: int = sa.Field(default=0, description="Approximate word count")
+    content_hash: str = sa.Field(default="", description="SHA256 hash of merged HTML content")
+    warnings: List[str] = sa.Field(
+        default=[],
+        sa_type=sa.JSON,
+        description="Detection anomalies or warnings for user review",
+    )
+
+    @staticmethod
+    def content_path(novel_id: str, serial: int) -> str:
+        """Merged chapter content file path."""
+        return f"novels/{novel_id}/merged/{serial:06}.zst"
+
+    @staticmethod
+    def paraphrased_path(novel_id: str, serial: int) -> str:
+        """Paraphrased merged chapter content file path."""
+        return f"novels/{novel_id}/merged/{serial:06}.paraphrased.zst"
+
+    @computed_field  # type: ignore[misc]
+    @property
+    def content_file(self) -> str:
+        """Merged content file path"""
+        return MergedChapter.content_path(self.novel_id, self.serial)
+
+    @computed_field  # type: ignore[misc]
+    @property
+    def is_available(self) -> bool:
+        """Merged content file is available"""
+        return ctx.files.exists(self.content_file)
+
+    @computed_field  # type: ignore[misc]
+    @property
+    def has_paraphrased(self) -> bool:
+        """Paraphrased merged content file is available"""
+        return ctx.files.exists(MergedChapter.paraphrased_path(self.novel_id, self.serial))

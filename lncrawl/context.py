@@ -122,6 +122,12 @@ class __AppContext__:
         return ChapterService()
 
     @cached_property
+    def merged_chapters(self):
+        from .services.merged_chapters import MergedChapterService
+
+        return MergedChapterService()
+
+    @cached_property
     def paraphraser(self):
         from .services.paraphraser import ParaphraserService
 

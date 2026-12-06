@@ -1,8 +1,8 @@
-from typing import Optional
+from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
-from ...dao import Chapter, Job, Novel
+from ...dao import Chapter, Job, MergedChapter, Novel
 
 
 class ReadChapterResponse(BaseModel):
@@ -29,4 +29,73 @@ class ReadChapterResponse(BaseModel):
     paraphrase_job: Optional[Job] = Field(
         default=None,
         description="Active background paraphrase job for this chapter, if any",
+    )
+
+
+class MergeChaptersRequest(BaseModel):
+    start_serial: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="Optional first raw section serial to include",
+    )
+    end_serial: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="Optional last raw section serial to include",
+    )
+
+
+class MergedChapterPreviewItem(BaseModel):
+    serial: int = Field(description="Proposed logical chapter serial")
+    title: str = Field(description="Detected chapter title")
+    detected_number: Optional[int] = Field(
+        default=None,
+        description="Parsed chapter number if a numbered heading was detected",
+    )
+    source_start_serial: int = Field(description="First raw section serial")
+    source_end_serial: int = Field(description="Last raw section serial")
+    source_spans: List[Dict[str, Any]] = Field(
+        default_factory=list,
+        description="Provenance spans from raw sections",
+    )
+    stitched_seams: int = Field(default=0, description="Mid-sentence/paragraph seams healed")
+    word_count: int = Field(default=0, description="Approximate word count")
+    warnings: List[str] = Field(default_factory=list, description="Detection warnings")
+    snippet: str = Field(default="", description="Opening text preview of the merged chapter")
+    has_paraphrased: bool = Field(
+        default=False,
+        description="Whether a paraphrased track will be carried over from paraphrased raw sections",
+    )
+
+
+class MergeChaptersPreviewResponse(BaseModel):
+    scanned_sections: int = Field(description="Number of crawled raw sections scanned")
+    skipped_sections: int = Field(
+        default=0,
+        description="Number of un-downloaded/empty sections skipped in range",
+    )
+    detected_chapters: int = Field(description="Number of merged chapters detected")
+    total_stitched_seams: int = Field(default=0, description="Total seams stitched")
+    total_warnings: int = Field(default=0, description="Total warnings across chapters")
+    items: List[MergedChapterPreviewItem] = Field(default_factory=list)
+
+
+class ReadMergedChapterResponse(BaseModel):
+    novel: Novel = Field(description="Novel details")
+    chapter: MergedChapter = Field(description="Merged chapter details")
+    content: Optional[str] = Field(default=None, description="Merged chapter HTML content")
+    next_id: Optional[str] = Field(default=None, description="Next merged chapter id")
+    previous_id: Optional[str] = Field(default=None, description="Previous merged chapter id")
+    word_count: int = Field(default=0, description="Word count of the merged content")
+    has_paraphrased: bool = Field(
+        default=False,
+        description="Whether a paraphrased version of this merged chapter exists",
+    )
+    is_paraphrased: bool = Field(
+        default=False,
+        description="Whether the returned content is the paraphrased version",
+    )
+    paraphrase_job: Optional[Job] = Field(
+        default=None,
+        description="Active background paraphrase job for this merged chapter, if any",
     )

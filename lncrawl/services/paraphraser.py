@@ -11,7 +11,7 @@ from bs4 import BeautifulSoup
 import httpx
 
 from ..context import ctx
-from ..dao import Chapter, LanguageCode, User
+from ..dao import Chapter, LanguageCode, MergedChapter, User
 from ..exceptions import AbortedException
 
 logger = logging.getLogger(__name__)
@@ -401,6 +401,70 @@ class ParaphraserService:
 
             logger.info(
                 "Paraphrasing chapter %s (chunk %d/%d) via %s/%s",
+                chapter.id,
+                idx,
+                total,
+                cfg["provider"],
+                cfg["model"],
+            )
+            rewritten = self._paraphrase_chunk_with_validation(
+                cfg=cfg,
+                chunk=chunk,
+                ref_map=chunk_ref_map,
+                signal=signal,
+            )
+            rewritten_chunks.append(rewritten)
+
+        merged_locked = "\n".join(rewritten_chunks)
+        restored_html = restore_glossary_terms(merged_locked, token_to_pair)
+        ctx.files.save_text(out_path, restored_html)
+        return restored_html
+
+    def paraphrase_merged_chapter(
+        self,
+        *,
+        user: User,
+        chapter: MergedChapter,
+        force: bool = False,
+        signal: Optional[Event] = None,
+    ) -> str:
+        """Paraphrase a merged chapter while preserving glossary spans."""
+        signal = signal or Event()
+        out_path = MergedChapter.paraphrased_path(chapter.novel_id, chapter.serial)
+
+        if not force and ctx.files.exists(out_path):
+            return ctx.files.load_text(out_path)
+
+        if not chapter.is_available:
+            raise ValueError("Merged chapter content is not available.")
+        source_html = ctx.files.load_text(chapter.content_file)
+        if not source_html or not source_html.strip():
+            raise ValueError("Merged chapter content is empty.")
+
+        cfg = self.resolve_provider_config(user)
+        resolved_html = ctx.novels.apply_glossary(
+            chapter.novel_id,
+            None,
+            source_html,
+            keep_tags=True,
+        )
+
+        locked_html, token_to_pair, token_to_chosen = lock_glossary_terms(resolved_html)
+        chunks = chunk_html_paragraphs(locked_html, max_chars=cfg["max_chunk_chars"])
+        if not chunks:
+            raise ValueError("Merged chapter content is empty.")
+
+        rewritten_chunks: List[str] = []
+        total = len(chunks)
+        for idx, chunk in enumerate(chunks, start=1):
+            if signal.is_set():
+                raise AbortedException()
+
+            chunk_tokens = sorted(set(_RE_TOKEN.findall(chunk)))
+            chunk_ref_map = {t: token_to_chosen[t] for t in chunk_tokens if t in token_to_chosen}
+
+            logger.info(
+                "Paraphrasing merged chapter %s (chunk %d/%d) via %s/%s",
                 chapter.id,
                 idx,
                 total,

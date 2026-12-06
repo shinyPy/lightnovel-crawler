@@ -8,13 +8,18 @@ from ...dao import (
     Artifact,
     Chapter,
     LanguageCode,
+    MergedChapter,
     Novel,
     NovelSort,
     User,
     Volume,
 )
 from ...exceptions import ServerErrors
-from ..models import Paginated
+from ..models import (
+    MergeChaptersPreviewResponse,
+    MergeChaptersRequest,
+    Paginated,
+)
 from ..security import ensure_admin, ensure_user
 
 # The root router
@@ -107,6 +112,65 @@ async def get_novel_chapters(
         novel_id=novel_id,
         language=language,
     )
+
+
+@router.get("/{novel_id}/merged-chapters", summary="Gets virtual merged chapters")
+async def get_novel_merged_chapters(
+    novel_id: str = Path(),
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=50, le=200),
+) -> Paginated[MergedChapter]:
+    return ctx.merged_chapters.list_page(
+        novel_id=novel_id,
+        offset=offset,
+        limit=limit,
+    )
+
+
+@router.post(
+    "/{novel_id}/merged-chapters/preview",
+    summary="Dry-run auto-detection of chapter headings across crawled sections",
+    dependencies=[Security(ensure_user)],
+)
+def preview_novel_merged_chapters(
+    novel_id: str = Path(),
+    body: Optional[MergeChaptersRequest] = Body(default=None),
+) -> MergeChaptersPreviewResponse:
+    req = body or MergeChaptersRequest()
+    return ctx.merged_chapters.preview(
+        novel_id=novel_id,
+        start_serial=req.start_serial,
+        end_serial=req.end_serial,
+    )
+
+
+@router.post(
+    "/{novel_id}/merged-chapters/apply",
+    summary="Materialize merged chapters into the non-destructive merged layer",
+    dependencies=[Security(ensure_user)],
+)
+def apply_novel_merged_chapters(
+    novel_id: str = Path(),
+    body: Optional[MergeChaptersRequest] = Body(default=None),
+) -> List[MergedChapter]:
+    req = body or MergeChaptersRequest()
+    return ctx.merged_chapters.apply(
+        novel_id=novel_id,
+        start_serial=req.start_serial,
+        end_serial=req.end_serial,
+    )
+
+
+@router.delete(
+    "/{novel_id}/merged-chapters",
+    summary="Clears all merged chapters for a novel without touching raw chapters",
+    dependencies=[Security(ensure_user)],
+)
+def clear_novel_merged_chapters(
+    novel_id: str = Path(),
+) -> Dict[str, int]:
+    deleted = ctx.merged_chapters.clear(novel_id)
+    return {"deleted": deleted}
 
 
 @router.get("/{novel_id}/artifacts", summary="Gets latest artifacts")

@@ -34,7 +34,13 @@ if TYPE_CHECKING:
         TranslateVolumesRequest,
     )
     from .library import LibraryCreateRequest, LibraryItem, LibraryUpdateRequest
-    from .novel import ReadChapterResponse
+    from .novel import (
+        MergeChaptersPreviewResponse,
+        MergeChaptersRequest,
+        MergedChapterPreviewItem,
+        ReadChapterResponse,
+        ReadMergedChapterResponse,
+    )
     from .pagination import Paginated
     from .sources import (
         AppInfo,
@@ -102,6 +108,10 @@ __all__ = [
     "LibraryItem",
     # novel
     "ReadChapterResponse",
+    "MergeChaptersRequest",
+    "MergedChapterPreviewItem",
+    "MergeChaptersPreviewResponse",
+    "ReadMergedChapterResponse",
     # pagination
     "Paginated",
     # user
@@ -159,6 +169,10 @@ _LAZY: dict[str, str] = {
     "LibraryItem": ".library",
     "LibraryUpdateRequest": ".library",
     "ReadChapterResponse": ".novel",
+    "MergeChaptersRequest": ".novel",
+    "MergedChapterPreviewItem": ".novel",
+    "MergeChaptersPreviewResponse": ".novel",
+    "ReadMergedChapterResponse": ".novel",
     "Paginated": ".pagination",
     "AppInfo": ".sources",
     "CrawlerIndex": ".sources",

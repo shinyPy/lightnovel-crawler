@@ -441,6 +441,42 @@ class JobService:
             type=JobType.CHAPTER_PARAPHRASE,
         )
 
+    def paraphrase_merged_chapter(
+        self,
+        user: User,
+        merged_id: str,
+        *,
+        force: bool = False,
+        parent_id: Optional[str] = None,
+        depends_on: Optional[str] = None,
+        **data: Any,
+    ) -> Job:
+        chapter = ctx.merged_chapters.get(merged_id)
+        data.update(
+            {
+                "chapter_id": merged_id,
+                "chapter_serial": chapter.serial,
+                "language": None,
+                "force": force,
+                "is_merged": True,
+            }
+        )
+        if not data.get("novel_title"):
+            novel = ctx.novels.get(chapter.novel_id)
+            data.update(
+                {
+                    "novel_id": novel.id,
+                    "novel_title": novel.title,
+                }
+            )
+        return self._create(
+            user=user,
+            data=data,
+            parent_id=parent_id,
+            depends_on=depends_on,
+            type=JobType.CHAPTER_PARAPHRASE,
+        )
+
     def paraphrase_many_chapters(
         self,
         user: User,
