@@ -18,12 +18,13 @@ downloaded, translated, and readable in the browser.**
 [![Lint](https://github.com/lncrawl/lightnovel-crawler/actions/workflows/lint.yml/badge.svg)](https://github.com/lncrawl/lightnovel-crawler/actions/workflows/lint.yml)
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/lncrawl/lightnovel-crawler)
 
-[**Download**](https://github.com/lncrawl/lightnovel-crawler#install) ·
+[**Download**](#install) ·
+[**lightnovel-refiner (UI)**](#lightnovel-refiner--fork-additions) ·
 [**Supported sources**](https://github.com/lncrawl/lightnovel-crawler/blob/master/SOURCES.md) ·
-[**Web app**](https://github.com/lncrawl/lightnovel-crawler#the-web-app) ·
-[**Command line**](https://github.com/lncrawl/lightnovel-crawler#the-command-line) ·
+[**Web app**](#the-web-app) ·
+[**Command line**](#the-command-line) ·
 [**Changelog**](https://github.com/lncrawl/lightnovel-crawler/blob/master/CHANGELOG.md) ·
-[**Contributing**](https://github.com/lncrawl/lightnovel-crawler/blob/master/.github/CONTRIBUTING.md)
+[**Contributing**](#contributing--development)
 
 </div>
 
@@ -48,6 +49,9 @@ Currently **361 sources** across 11 languages, served by **446 crawlers**.
 
 [![The web app](https://raw.githubusercontent.com/lncrawl/lightnovel-crawler/master/res/screenshots/novels.png)](https://raw.githubusercontent.com/lncrawl/lightnovel-crawler/master/res/screenshots/novels.png)
 
+> **Modified Fork for [`lightnovel-refiner`](https://github.com/shinyPy/lightnovel-refiner):**
+> This repository ([`shinyPy/lightnovel-crawler`](https://github.com/shinyPy/lightnovel-crawler), `modified` branch) extends upstream `lncrawl/lightnovel-crawler` with backend APIs and services for **glossary-safe AI paraphrasing**, **plain-text + span glossary resolution**, **WTR-Lab community term votes**, **virtual merged chapters**, **encrypted source session cookies**, **forced chapter refetching**, and **paraphrased, glossary-aware e-book exports**. See [lightnovel-refiner & Fork Additions](#lightnovel-refiner--fork-additions) for full details and local setup.
+
 > **Personal use only.** Sites publish fiction under their own terms and copyright. Use this
 > for personal backups of content you have legitimate access to. Do not redistribute or sell
 > someone else's work.
@@ -65,6 +69,49 @@ Currently **361 sources** across 11 languages, served by **446 crawlers**.
 | **Knows _why_ a site said no**                 | Blocks are diagnosed rather than retried — see [below](https://github.com/lncrawl/lightnovel-crawler#when-a-site-says-no). A challenge page served as `200` is a failure, not a chapter.                                                             |
 | **Fix a source without leaving the browser**   | The source editor gives you the crawler file with completions and diagnostics from a real language server, and a test run that streams its results back.                                                                                            |
 | **Scriptable end to end**                      | Everything the web app does goes through a documented REST API — OpenAPI at `/docs`, ReDoc at `/redoc`.                                                                                                                                             |
+
+## lightnovel-refiner & Fork Additions
+
+This fork serves as the required backend for **[`lightnovel-refiner`](https://github.com/shinyPy/lightnovel-refiner)** (`lncrawl-ui`) — a custom local web novel reader and AI light novel editor built with **React, TypeScript, and Vite** for reading, refining, and exporting machine-translated (MTL) light novels. Upstream `lncrawl/lightnovel-crawler` does not include the APIs listed below.
+
+### What this fork & `lightnovel-refiner` add
+
+- **AI Light Novel Editor (Global & Per-Novel):** Rewrite stiff MTL chapters into smooth English light novel prose using **Gemini**, **DeepSeek**, **OpenAI**, **OpenRouter**, **Local Ollama**, or any OpenAI-compatible endpoint — with optional **per-novel overrides** for model and prompt settings. Glossary terms are locked during paraphrasing and original chapters are never overwritten, so you can toggle **Original / Paraphrased** anytime.
+- **Interactive Glossary & WTR-Lab Community Votes:**
+  - Click or tap any highlighted term to pick from cached, indexed **WTR-Lab community-voted translations** (with vote counts) or enter a custom term, with automatic WTR-Lab debrand token resolution.
+  - Highlight any plain-text word or phrase in a chapter (e.g. `Kong` → `Sora`) to replace all occurrences across the entire novel, paraphrased chapters, and exports.
+  - Smart term popover auto-flips above/below on desktop and opens as a scrollable bottom sheet on mobile.
+- **Virtual Merged Chapters:** Stitch ranges of chapters into virtual merged chapters on the backend for continuous reading, AI paraphrasing, and one-click rich-text copying.
+- **WTR-Lab Session Login (Encrypted Cookies):** Paste your browser session cookie (e.g. after signing in via GitHub/Google OAuth) in **AI Editor → WTR-Lab Login** to store it encrypted on the backend and fetch authenticated AI-translated chapters.
+- **Flexible Crawling & Forced Refetching:** Add novels by URL and choose **Metadata only**, an inclusive **Custom** chapter range (`From #`–`To #`), or **All chapters**. Novel pages include a collapsible batch chapter fetcher, quick chapter jump navigation, and one-click **Refetch** inside the reader.
+- **Glossary-Aware & Paraphrased Exports:** Export novels to **EPUB**, **JSON**, or **TXT** with your saved glossary terms resolved and an option to use AI-paraphrased chapters when available.
+- **Responsive PC & Mobile Reader:**
+  - **Sticky Reader Header & Progress Bar:** Displays novel breadcrumb, chapter title, quick Original/AI toggle, glossary count, and live scroll progress — staying docked on desktop and auto-hiding on downward scroll on mobile.
+  - **Adaptive Controls:** Floating Display / Chapter & AI popover on desktop (`≥ 768px`) and a swipe-friendly bottom sheet on mobile (`< 768px`).
+  - **Rich Typography & Themes:** Light, Sepia, and Dark themes; 5 reading fonts (**Nunito**, **Roboto**, **Lora**, **Lexend**, **OpenDyslexic**); adjustable font size, line height, desktop page width (**Narrow** / **Medium** / **Wide**), and toggleable glossary highlights.
+  - **Desktop Keyboard Shortcuts:** `←` / `→` previous/next chapter, `S` or `T` reader settings, `G` glossary drawer, `H` toggle term highlights, `V` switch Original/Paraphrased, `Esc` close active panel.
+
+### Quick Start with `lightnovel-refiner`
+
+1. **Clone and start this modified backend** (runs on `http://127.0.0.1:8181`, OpenAPI docs at `/docs`):
+
+   ```bash
+   git clone https://github.com/shinyPy/lightnovel-crawler.git
+   cd lightnovel-crawler
+   make install   # installs uv and syncs all Python dependencies
+   make dev       # starts the server on :8181 with auto-reload (or use `make start`)
+   ```
+
+2. **Install and start `lightnovel-refiner`** (runs on `http://localhost:5173` and proxies `/api` and `/static` to port `8181`):
+
+   ```bash
+   git clone https://github.com/shinyPy/lightnovel-refiner.git
+   cd lightnovel-refiner
+   npm install
+   npm run dev
+   ```
+
+   _If the backend runs on a different host or port, set `VITE_API_TARGET` before starting Vite (for example, `VITE_API_TARGET=http://127.0.0.1:9000 npm run dev`)._
 
 ## Install
 
@@ -291,17 +338,33 @@ already knows how to crawl it — those sources are about ten lines. Everything 
 handful of selectors. The walkthrough is in
 [CONTRIBUTING.md](https://github.com/lncrawl/lightnovel-crawler/blob/master/.github/CONTRIBUTING.md#adding-a-source-crawler).
 
-## Contributing
+## Contributing & Development
 
-Bug fixes, new sources and documentation are all welcome.
+Bug fixes, new sources, UI refinements and documentation are all welcome.
+
+### Backend (`lightnovel-crawler`)
 
 ```bash
-git clone https://github.com/lncrawl/lightnovel-crawler.git
+git clone https://github.com/shinyPy/lightnovel-crawler.git
 cd lightnovel-crawler
 make install   # installs uv, syncs every dependency
-make start     # runs the server
+make dev       # runs the server with auto-reload on http://127.0.0.1:8181
 make lint      # pyright + ruff — run this before opening a PR
 ```
+
+### Frontend (`lightnovel-refiner`)
+
+Run the backend above in one terminal, then start the React/TypeScript/Vite frontend in another:
+
+```bash
+git clone https://github.com/shinyPy/lightnovel-refiner.git
+cd lightnovel-refiner
+npm install
+npm run dev    # Vite dev server on http://localhost:5173 (proxies /api and /static -> :8181)
+npm run build  # TypeScript typecheck (tsc -b) + production bundle
+```
+
+`lightnovel-refiner` talks to this backend via `/api` and `/static` (configured in `vite.config.ts`, overridable via `VITE_API_TARGET`). When adding or changing backend endpoints in `lncrawl/server/api/`, check `/docs` for the generated OpenAPI schema and keep the corresponding frontend types/clients in sync.
 
 <details>
 <summary>The rest of the Makefile</summary>
@@ -348,8 +411,10 @@ make version          # print the current version
 
 </details>
 
-The web UI is a separate repository,
-[lncrawl-web](https://github.com/lncrawl/lncrawl-web); its build is synced into this one by CI.
+The custom frontend for this fork is maintained in
+[lightnovel-refiner](https://github.com/shinyPy/lightnovel-refiner) (React, TypeScript, Vite).
+The upstream built-in web UI lives in
+[lncrawl-web](https://github.com/lncrawl/lncrawl-web) and its build is synced into upstream by CI.
 [AGENTS.md](https://github.com/lncrawl/lightnovel-crawler/blob/master/AGENTS.md) holds the
 architecture and the invariants that break silently, and
 [CONTRIBUTING.md](https://github.com/lncrawl/lightnovel-crawler/blob/master/.github/CONTRIBUTING.md)
