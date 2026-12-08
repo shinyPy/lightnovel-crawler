@@ -86,9 +86,10 @@ class WebnovelCrawler(SoupTemplate):
             raise LNException("Invalid JSON: no bookName")
         novel.title = book_info["bookName"]
 
+        cover_ts = book_info.get("coverUpdateTime") or int(1000 * time())
         novel.cover_url = self.absolute_url(
             f"//book-pic.webnovel.com/bookcover/{novel.novel_id}"
-            + f"?coverUpdateTime{int(1000 * time())}&imageMogr2/thumbnail/600x"
+            + f"?coverUpdateTime={cover_ts}&imageMogr2/thumbnail/600x"
         )
 
         if "authorName" in book_info:
@@ -97,6 +98,34 @@ class WebnovelCrawler(SoupTemplate):
             novel.author = ", ".join(
                 [x.get("name") for x in book_info["authorItems"] if x.get("name")]
             )
+
+        description = (book_info.get("description") or "").strip()
+        if description:
+            novel.synopsis = description
+
+        tags = []
+        seen_tags = set()
+        category_name = (book_info.get("categoryName") or "").strip()
+        if category_name:
+            seen_tags.add(category_name.lower())
+            tags.append(category_name)
+        for tag_info in book_info.get("tagInfos") or []:
+            if not isinstance(tag_info, dict):
+                continue
+            raw_tag = (tag_info.get("enTagName") or tag_info.get("tagName") or "").strip()
+            if not raw_tag:
+                continue
+            normalized = raw_tag.title() if raw_tag.isupper() else raw_tag
+            key = normalized.lower()
+            if key not in seen_tags:
+                seen_tags.add(key)
+                tags.append(normalized)
+        if tags:
+            novel.tags = tags
+
+        lang_name = (book_info.get("languageName") or "").strip().lower()
+        if len(lang_name) == 2 and lang_name.isalpha():
+            novel.language = lang_name
 
         # To get the chapter list catalog
         soup = self.scraper.get_soup(f"{novel.url.strip('/')}/catalog")
