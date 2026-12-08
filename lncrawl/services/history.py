@@ -1,12 +1,20 @@
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 from sqlalchemy.exc import IntegrityError
 import sqlmodel as sq
 
 from ..context import ctx
 from ..core.taskman import TaskManager
-from ..dao import Chapter, Novel, ReadHistory
-from ..server.models import ContinueReadingResponse, Paginated, ReadHistoryNovel
+from ..dao import Chapter, MergedChapter, Novel, ReadHistory, ReadingProgress
+from ..server.models import (
+    ContinueReadingEntry,
+    ContinueReadingResponse,
+    Paginated,
+    ReadHistoryNovel,
+    ReadingProgressItem,
+    ReadingProgressUpdate,
+)
+from ..utils.time_utils import current_timestamp
 
 
 class ReadHistoryService:
@@ -205,3 +213,163 @@ class ReadHistoryService:
             )
             sess.exec(stmt)
             sess.commit()
+
+    @staticmethod
+    def _to_progress_item(row: ReadingProgress) -> ReadingProgressItem:
+        return ReadingProgressItem(
+            novel_id=row.novel_id,
+            chapter_id=row.chapter_id,
+            is_merged=row.is_merged,
+            chapter_serial=row.chapter_serial,
+            chapter_title=row.chapter_title,
+            version=row.version,
+            block_index=row.block_index,
+            block_offset_ratio=row.block_offset_ratio,
+            scroll_percent=row.scroll_percent,
+            updated_at=row.updated_at,
+        )
+
+    def list_reading_progress(
+        self, user_id: str, limit: int = 50
+    ) -> List[ContinueReadingEntry]:
+        with ctx.db.session() as sess:
+            rows = sess.exec(
+                sq.select(ReadingProgress)
+                .where(ReadingProgress.user_id == user_id)
+                .order_by(sq.desc(ReadingProgress.updated_at))
+                .limit(limit)
+            ).all()
+
+            if not rows:
+                return []
+
+            novel_ids = [r.novel_id for r in rows]
+            novels = {
+                n.id: n
+                for n in sess.exec(
+                    sq.select(Novel).where(sq.col(Novel.id).in_(novel_ids))
+                ).all()
+            }
+
+            items: List[ContinueReadingEntry] = []
+            for row in rows:
+                novel = novels.get(row.novel_id)
+                if not novel:
+                    continue
+                items.append(
+                    ContinueReadingEntry(
+                        novel=novel,
+                        novel_id=row.novel_id,
+                        chapter_id=row.chapter_id,
+                        is_merged=row.is_merged,
+                        chapter_serial=row.chapter_serial,
+                        chapter_title=row.chapter_title,
+                        version=row.version,
+                        block_index=row.block_index,
+                        block_offset_ratio=row.block_offset_ratio,
+                        scroll_percent=row.scroll_percent,
+                        updated_at=row.updated_at,
+                    )
+                )
+            return items
+
+    def get_reading_progress(
+        self, user_id: str, novel_id: str
+    ) -> Optional[ReadingProgressItem]:
+        with ctx.db.session() as sess:
+            row = sess.exec(
+                sq.select(ReadingProgress)
+                .where(ReadingProgress.user_id == user_id)
+                .where(ReadingProgress.novel_id == novel_id)
+            ).first()
+            return self._to_progress_item(row) if row else None
+
+    def upsert_reading_progress(
+        self, user_id: str, novel_id: str, payload: ReadingProgressUpdate
+    ) -> ReadingProgressItem:
+        now = current_timestamp()
+        incoming_ts = payload.updated_at if payload.updated_at and payload.updated_at > 0 else now
+        version = payload.version if payload.version in ("paraphrased", "original") else "paraphrased"
+        block_index = max(0, int(payload.block_index))
+        block_offset_ratio = min(1.0, max(0.0, float(payload.block_offset_ratio)))
+        scroll_percent = min(1.0, max(0.0, float(payload.scroll_percent)))
+
+        with ctx.db.session() as sess:
+            chapter_serial = payload.chapter_serial
+            chapter_title = payload.chapter_title
+            if chapter_serial is None or not chapter_title:
+                if payload.is_merged:
+                    merged = sess.get(MergedChapter, payload.chapter_id)
+                    if merged:
+                        chapter_serial = chapter_serial if chapter_serial is not None else merged.serial
+                        chapter_title = chapter_title or merged.title
+                else:
+                    chapter = sess.get(Chapter, payload.chapter_id)
+                    if chapter:
+                        chapter_serial = chapter_serial if chapter_serial is not None else chapter.serial
+                        chapter_title = chapter_title or chapter.title
+
+            existing = sess.exec(
+                sq.select(ReadingProgress)
+                .where(ReadingProgress.user_id == user_id)
+                .where(ReadingProgress.novel_id == novel_id)
+            ).first()
+
+            if existing:
+                if existing.updated_at > incoming_ts:
+                    return self._to_progress_item(existing)
+                existing.chapter_id = payload.chapter_id
+                existing.is_merged = payload.is_merged
+                existing.chapter_serial = chapter_serial
+                existing.chapter_title = chapter_title
+                existing.version = version
+                existing.block_index = block_index
+                existing.block_offset_ratio = block_offset_ratio
+                existing.scroll_percent = scroll_percent
+                existing.updated_at = incoming_ts
+                sess.add(existing)
+                sess.commit()
+                sess.refresh(existing)
+                return self._to_progress_item(existing)
+
+            row = ReadingProgress(
+                user_id=user_id,
+                novel_id=novel_id,
+                chapter_id=payload.chapter_id,
+                is_merged=payload.is_merged,
+                chapter_serial=chapter_serial,
+                chapter_title=chapter_title,
+                version=version,
+                block_index=block_index,
+                block_offset_ratio=block_offset_ratio,
+                scroll_percent=scroll_percent,
+                updated_at=incoming_ts,
+            )
+            try:
+                sess.add(row)
+                sess.commit()
+                sess.refresh(row)
+                return self._to_progress_item(row)
+            except IntegrityError:
+                sess.rollback()
+                existing = sess.exec(
+                    sq.select(ReadingProgress)
+                    .where(ReadingProgress.user_id == user_id)
+                    .where(ReadingProgress.novel_id == novel_id)
+                ).first()
+                if not existing:
+                    raise
+                if existing.updated_at <= incoming_ts:
+                    existing.chapter_id = payload.chapter_id
+                    existing.is_merged = payload.is_merged
+                    existing.chapter_serial = chapter_serial
+                    existing.chapter_title = chapter_title
+                    existing.version = version
+                    existing.block_index = block_index
+                    existing.block_offset_ratio = block_offset_ratio
+                    existing.scroll_percent = scroll_percent
+                    existing.updated_at = incoming_ts
+                    sess.add(existing)
+                    sess.commit()
+                    sess.refresh(existing)
+                return self._to_progress_item(existing)

@@ -12,7 +12,7 @@ from .chapter_image import ChapterImage
 from .job import Job
 from .library import Library, LibraryFavorite, LibraryNovel
 from .novel import Novel, NovelGlossary, NovelTranslation
-from .read_history import ReadHistory
+from .read_history import ReadHistory, ReadingProgress
 from .secrets import Secret
 from .tag import NovelTag, Tag
 from .user import User, UserToken
@@ -37,6 +37,7 @@ models: List[Type[SQLModel]] = [
     MergedChapter,
     ChapterImage,
     ReadHistory,
+    ReadingProgress,
     Artifact,
     Job,
     Secret,

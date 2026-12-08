@@ -1,10 +1,17 @@
-from typing import Dict
+from typing import Dict, List, Optional
 
-from fastapi import APIRouter, Path, Query, Security
+from fastapi import APIRouter, Body, Path, Query, Security
 
 from ...context import ctx
 from ...dao import User
-from ..models import ContinueReadingResponse, Paginated, ReadHistoryNovel
+from ..models import (
+    ContinueReadingEntry,
+    ContinueReadingResponse,
+    Paginated,
+    ReadHistoryNovel,
+    ReadingProgressItem,
+    ReadingProgressUpdate,
+)
 from ..security import ensure_user
 
 # The root router
@@ -59,3 +66,28 @@ def get_read_history_by_chapters(
     chapter_id: str = Query(description="Chapter id (can be comma separated)"),
 ) -> Dict[str, bool]:
     return ctx.history.list(user.id, chapter_id=chapter_id)
+
+
+@router.get("/progress", summary="List synced reading progress for the current user")
+def list_reading_progress(
+    user: User = Security(ensure_user),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> List[ContinueReadingEntry]:
+    return ctx.history.list_reading_progress(user.id, limit=limit)
+
+
+@router.get("/progress/{novel_id}", summary="Get synced reading progress for a novel")
+def get_reading_progress(
+    user: User = Security(ensure_user),
+    novel_id: str = Path(description="Novel id"),
+) -> Optional[ReadingProgressItem]:
+    return ctx.history.get_reading_progress(user.id, novel_id)
+
+
+@router.put("/progress/{novel_id}", summary="Save synced reading progress for a novel")
+def save_reading_progress(
+    user: User = Security(ensure_user),
+    novel_id: str = Path(description="Novel id"),
+    body: ReadingProgressUpdate = Body(),
+) -> ReadingProgressItem:
+    return ctx.history.upsert_reading_progress(user.id, novel_id, body)

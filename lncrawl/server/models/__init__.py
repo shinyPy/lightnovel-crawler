@@ -18,7 +18,13 @@ if TYPE_CHECKING:
         FeedbackRespondRequest,
         FeedbackUpdateRequest,
     )
-    from .history import ContinueReadingResponse, ReadHistoryNovel
+    from .history import (
+        ContinueReadingEntry,
+        ContinueReadingResponse,
+        ReadHistoryNovel,
+        ReadingProgressItem,
+        ReadingProgressUpdate,
+    )
     from .job import (
         FetchChaptersRequest,
         FetchImagesRequest,
@@ -135,6 +141,9 @@ __all__ = [
     # history
     "ContinueReadingResponse",
     "ReadHistoryNovel",
+    "ReadingProgressUpdate",
+    "ReadingProgressItem",
+    "ContinueReadingEntry",
 ]
 
 # name -> submodule holding it (relative to this package)
@@ -153,6 +162,9 @@ _LAZY: dict[str, str] = {
     "FeedbackUpdateRequest": ".feedback",
     "ContinueReadingResponse": ".history",
     "ReadHistoryNovel": ".history",
+    "ReadingProgressUpdate": ".history",
+    "ReadingProgressItem": ".history",
+    "ContinueReadingEntry": ".history",
     "FetchChaptersRequest": ".job",
     "FetchImagesRequest": ".job",
     "FetchLatestRequest": ".job",
