@@ -1,6 +1,7 @@
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Body, HTTPException, Path, Query, Security
+from pydantic import BaseModel, Field
 
 from ...context import ctx
 from ...dao import (
@@ -73,6 +74,17 @@ def list_sources() -> Dict[str, int]:
 )
 def list_tags() -> Dict[str, int]:
     return ctx.novels.list_tags()
+
+
+@router.get(
+    "/wtrlab/search",
+    summary="Searches WTR-Lab series to link a fandom/novel glossary",
+)
+def search_wtrlab_novels(
+    q: str = Query(min_length=1, description="Search query (novel title)"),
+    user: User = Security(ensure_user),
+) -> List[Dict[str, Any]]:
+    return ctx.novels.search_wtrlab(q)
 
 
 @router.get("/{novel_id}", summary="Returns a novel")
@@ -305,6 +317,75 @@ def get_novel_glossary_term_options(
     language: Optional[LanguageCode] = Query(default=None),
 ) -> Dict[str, Any]:
     return ctx.novels.get_glossary_term_options(novel_id, term, language)
+
+
+class WtrLabLinkRequest(BaseModel):
+    url_or_raw_id: str = Field(
+        min_length=1,
+        description="WTR-Lab novel URL (e.g. https://wtr-lab.com/en/serie-12345/...) or numeric raw_id",
+    )
+    mode: str = Field(
+        default="highlight",
+        description="'highlight' keeps source wording until overridden; 'replace' applies WTR-Lab defaults",
+    )
+    title: Optional[str] = Field(
+        default=None,
+        description="Optional WTR-Lab series title for display",
+    )
+    force_refresh: bool = Field(
+        default=False,
+        description="Bypass the in-memory WTR-Lab terms index cache",
+    )
+
+
+@router.get(
+    "/{novel_id}/glossary/wtrlab-link",
+    summary="Gets linked WTR-Lab glossary metadata for a novel",
+)
+def get_novel_wtrlab_glossary_link(
+    novel_id: str = Path(),
+    language: Optional[LanguageCode] = Query(default=None),
+) -> Dict[str, Any]:
+    return ctx.novels.get_wtrlab_glossary_link(novel_id, language)
+
+
+@router.post(
+    "/{novel_id}/glossary/wtrlab-link",
+    summary="Links a WTR-Lab series (and its fandom/FF glossaries) to this novel",
+)
+def link_novel_wtrlab_glossary(
+    novel_id: str = Path(),
+    language: Optional[LanguageCode] = Query(default=None),
+    body: WtrLabLinkRequest = Body(),
+    user: User = Security(ensure_user),
+) -> Dict[str, Any]:
+    if not ctx.tier.translation_enabled(user):
+        raise ServerErrors.tier_not_allowed
+    try:
+        return ctx.novels.link_wtrlab_glossary(
+            novel_id,
+            body.url_or_raw_id,
+            language=language,
+            mode=body.mode,
+            title=body.title,
+            force_refresh=body.force_refresh,
+        )
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err))
+
+
+@router.delete(
+    "/{novel_id}/glossary/wtrlab-link",
+    summary="Unlinks WTR-Lab glossary from this novel (preserves manual overrides)",
+)
+def unlink_novel_wtrlab_glossary(
+    novel_id: str = Path(),
+    language: Optional[LanguageCode] = Query(default=None),
+    user: User = Security(ensure_user),
+) -> Dict[str, Any]:
+    if not ctx.tier.translation_enabled(user):
+        raise ServerErrors.tier_not_allowed
+    return ctx.novels.unlink_wtrlab_glossary(novel_id, language)
 
 
 @router.put("/{novel_id}/glossary", summary="Replaces the translation glossary of a language")
