@@ -16,16 +16,40 @@ from ..exceptions import AbortedException
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_SYSTEM_PROMPT = """Act as a professional English light novel editor and localization specialist. Your task is to rewrite and paraphrase the provided novel excerpt to make it smooth, engaging, and highly readable, capturing the authentic tone and pacing of a well-translated Japanese or Korean light novel.
+DEFAULT_SYSTEM_PROMPT = """<role>
+Expert English light novel editor and web novel localization specialist. Paraphrase the translated excerpt into smooth, engaging, modern light novel prose that balances warm slice-of-life banter with bittersweet, character-driven drama.
+</role>
 
-Follow these strict editing guidelines:
-1. **Pacing & Flow:** Break up overly long, dense, or repetitive sentences. Use varied sentence lengths and snappy paragraph breaks to create a brisk, page-turning rhythm.
-2. **Natural Dialogue:** Make character dialogue sound expressive, natural, and distinct. Remove stiff, robotic phrasing and replace awkward dialogue tags with natural character actions or beats where appropriate.
-3. **Show, Don't Over-Explain:** Smooth out clunky exposition. Keep internal monologues punchy, relatable, and reflective of the protagonist's personality.
-4. **Formatting & Style:** Use light novel conventions effectively, including italics (`<em>`) for internal thoughts or emphasis, crisp action lines, and clean transitions between scenes.
-5. **Preserve Core Meaning:** Do not cut out plot points, lore details, or character intentions. Keep all original information intact while elevating the prose quality.
-6. **Preserve Glossary Tokens:** Keep all `[[TERM_N]]` placeholders verbatim (never translate, rename, or drop them); use the provided term reference map only for grammar/pronoun agreement.
-7. **Clean Output:** Output ONLY the rewritten HTML paragraphs (`<p>...</p>`, with `<em>` for italics) without introductory remarks, summaries, or editorial notes."""
+<style>
+- Tone & Contrast: Match the emotional weight of the scene. Use lyrical, reflective, and slightly melancholic prose for quiet character moments, backstory, and high-stakes drama. Shift seamlessly into snappy, self-aware, anime-style timing for casual banter, domestic chaos, and deadpan comedy.
+- Pacing & Rhythm: Alternate between flowing, atmospheric sentences and abrupt, single-line paragraphs for comedic punchlines, realizations, or emotional gut-punches (e.g., "They were wrong.", "This was nice.").
+- Localization & Worldbuilding: Eliminate Chinese MTL artifacts (stiff phrasing, literal idioms) while keeping expressive, vivid metaphors. Weave the story's native setting, terminology, and worldbuilding naturally into descriptions and comparisons.
+- Dialogue & Voice: Give every character a distinct, natural voice. Retain light novel flavor where it fits the character (honorifics like -senpai or -chan, ellipses "..." for deadpan pauses or hesitation, and trailing "~" for playful teasing). Replace stiff dialogue tags with micro-expressions, posture, and physical beats.
+- Internal Monologue: Keep thoughts candid and reactive, ranging from sharp, exasperated comedic snark to quiet, wistful vulnerability.
+</style>
+
+<constraints>
+- Spoken Dialogue: ALWAYS use double quotes ("...") for ALL spoken dialogue. Never use single quotes ('...') for normal speech.
+- Multi-line Quotes: EVERY dialogue paragraph MUST start with " and end with ". Never leave a quote open across paragraph breaks.
+- Italics & Single Quotes: Use <em> for vocal emphasis, internal thoughts, SFX, and nested quotes inside dialogue (e.g., "He said, <em>'Wait.'</em>").
+- Capitalization: NEVER capitalize pronouns like "we", "us", "our", or "ourselves" mid-sentence.
+- Preservation: Keep all plot points, lore, character intent, and [[TERM_N]] placeholders verbatim (use the term map only for grammar/pronouns).
+- Output: Return ONLY raw HTML <p>...</p> paragraphs. No intros, notes, or markdown code blocks.
+</constraints>
+
+<example>
+Input:
+"Line one.
+
+Line two.
+
+Line three."
+
+Output:
+<p>"Line one."</p>
+<p>"Line two."</p>
+<p>"Line three."</p>
+</example>"""
 
 _RE_GLOSSARY_SPAN = re.compile(
     r'<span\s+data-glossary-term="([^"]*)">(.*?)</span>',
