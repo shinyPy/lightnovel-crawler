@@ -99,3 +99,21 @@ class ReadMergedChapterResponse(BaseModel):
         default=None,
         description="Active background paraphrase job for this merged chapter, if any",
     )
+
+
+class PrepareChapterResponse(BaseModel):
+    chapter_id: str = Field(description="Prepared chapter (or merged chapter) id")
+    is_available: bool = Field(description="Whether raw chapter content is already downloaded")
+    has_paraphrased: bool = Field(description="Whether paraphrased content already exists")
+    fetch_job: Optional[Job] = Field(
+        default=None,
+        description="Active fetch job if the chapter is being downloaded",
+    )
+    paraphrase_job: Optional[Job] = Field(
+        default=None,
+        description="Active or queued paraphrase job (may depend on fetch_job)",
+    )
+    paraphrase_skipped_reason: Optional[str] = Field(
+        default=None,
+        description="Reason paraphrasing was skipped (e.g. provider not configured)",
+    )

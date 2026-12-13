@@ -289,7 +289,7 @@ class ChapterService:
             content = ctx.files.load_text(chapter.content_file)
         elif auto_fetch:
             job = ctx.jobs.get_chapter_job(user.id, chapter_id)
-            if not job:
+            if not job or job.is_done:
                 job = ctx.jobs.fetch_chapter(user, chapter_id)
 
         translation_engine: Optional[str] = None

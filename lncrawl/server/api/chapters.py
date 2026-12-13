@@ -3,9 +3,9 @@ from typing import List, Literal, Optional
 from fastapi import APIRouter, HTTPException, Path, Query, Security
 
 from ...context import ctx
-from ...dao import ActivityType, Chapter, ChapterImage, Job, LanguageCode, User
+from ...dao import ActivityType, Chapter, ChapterImage, Job, LanguageCode, MergedChapter, User
 from ...exceptions import ServerErrors
-from ..models import ReadChapterResponse, ReadMergedChapterResponse
+from ..models import PrepareChapterResponse, ReadChapterResponse, ReadMergedChapterResponse
 from ..security import ensure_user
 
 # The root router
@@ -57,6 +57,53 @@ def paraphrase_merged_chapter(
         fresh_user,
         merged_id,
         force=force,
+    )
+
+
+@router.post(
+    "/merged/{merged_id}/prepare",
+    summary="Idempotently prepare (paraphrase) a merged chapter in the background",
+)
+def prepare_merged_chapter(
+    user: User = Security(ensure_user),
+    merged_id: str = Path(),
+    paraphrase: bool = Query(
+        default=True,
+        description="Also queue an AI paraphrase job if not already paraphrased",
+    ),
+) -> PrepareChapterResponse:
+    fresh_user = ctx.users.get(user.id)
+    chapter = ctx.merged_chapters.get(merged_id)
+    is_available = chapter.is_available
+    paraphrased_path = MergedChapter.paraphrased_path(chapter.novel_id, chapter.serial)
+    has_paraphrased = ctx.files.exists(paraphrased_path)
+
+    paraphrase_job: Optional[Job] = None
+    paraphrase_skipped_reason: Optional[str] = None
+
+    if paraphrase and is_available and not has_paraphrased:
+        try:
+            ctx.paraphraser.resolve_provider_config(fresh_user, novel_id=chapter.novel_id)
+        except ValueError as err:
+            paraphrase_skipped_reason = str(err)
+        else:
+            existing = ctx.jobs.get_chapter_paraphrase_job(user.id, merged_id, None)
+            if existing:
+                paraphrase_job = existing
+            else:
+                paraphrase_job = ctx.jobs.paraphrase_merged_chapter(
+                    fresh_user,
+                    merged_id,
+                    force=False,
+                )
+
+    return PrepareChapterResponse(
+        chapter_id=merged_id,
+        is_available=is_available,
+        has_paraphrased=has_paraphrased,
+        fetch_job=None,
+        paraphrase_job=paraphrase_job,
+        paraphrase_skipped_reason=paraphrase_skipped_reason,
     )
 
 
@@ -176,4 +223,66 @@ def paraphrase_chapter(
         chapter_id,
         language=language,
         force=force,
+    )
+
+
+@router.post(
+    "/{chapter_id}/prepare",
+    summary="Idempotently prefetch and paraphrase a chapter in the background",
+)
+def prepare_chapter(
+    user: User = Security(ensure_user),
+    chapter_id: str = Path(),
+    language: Optional[LanguageCode] = Query(
+        default=None,
+        description="Optional translated language code to prepare",
+    ),
+    paraphrase: bool = Query(
+        default=True,
+        description="Also queue an AI paraphrase job (chained after fetch if needed)",
+    ),
+) -> PrepareChapterResponse:
+    fresh_user = ctx.users.get(user.id)
+    chapter = ctx.chapters.get(chapter_id)
+
+    is_available = chapter.is_available
+    fetch_job: Optional[Job] = None
+    if not is_available:
+        existing_fetch = ctx.jobs.get_chapter_job(user.id, chapter_id)
+        if existing_fetch and not existing_fetch.is_done:
+            fetch_job = existing_fetch
+        else:
+            fetch_job = ctx.jobs.fetch_chapter(fresh_user, chapter_id)
+
+    paraphrased_path = Chapter.paraphrased_path(chapter.novel_id, chapter.serial, language)
+    has_paraphrased = ctx.files.exists(paraphrased_path)
+
+    paraphrase_job: Optional[Job] = None
+    paraphrase_skipped_reason: Optional[str] = None
+
+    if paraphrase and not has_paraphrased:
+        try:
+            ctx.paraphraser.resolve_provider_config(fresh_user, novel_id=chapter.novel_id)
+        except ValueError as err:
+            paraphrase_skipped_reason = str(err)
+        else:
+            existing_para = ctx.jobs.get_chapter_paraphrase_job(user.id, chapter_id, language)
+            if existing_para:
+                paraphrase_job = existing_para
+            else:
+                paraphrase_job = ctx.jobs.paraphrase_chapter(
+                    fresh_user,
+                    chapter_id,
+                    language=language,
+                    force=False,
+                    depends_on=fetch_job.id if fetch_job else None,
+                )
+
+    return PrepareChapterResponse(
+        chapter_id=chapter_id,
+        is_available=is_available,
+        has_paraphrased=has_paraphrased,
+        fetch_job=fetch_job,
+        paraphrase_job=paraphrase_job,
+        paraphrase_skipped_reason=paraphrase_skipped_reason,
     )

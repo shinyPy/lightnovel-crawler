@@ -44,6 +44,7 @@ if TYPE_CHECKING:
         MergeChaptersPreviewResponse,
         MergeChaptersRequest,
         MergedChapterPreviewItem,
+        PrepareChapterResponse,
         ReadChapterResponse,
         ReadMergedChapterResponse,
     )
@@ -118,6 +119,7 @@ __all__ = [
     "MergedChapterPreviewItem",
     "MergeChaptersPreviewResponse",
     "ReadMergedChapterResponse",
+    "PrepareChapterResponse",
     # pagination
     "Paginated",
     # user
@@ -185,6 +187,7 @@ _LAZY: dict[str, str] = {
     "MergedChapterPreviewItem": ".novel",
     "MergeChaptersPreviewResponse": ".novel",
     "ReadMergedChapterResponse": ".novel",
+    "PrepareChapterResponse": ".novel",
     "Paginated": ".pagination",
     "AppInfo": ".sources",
     "CrawlerIndex": ".sources",
