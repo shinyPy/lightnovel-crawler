@@ -448,6 +448,31 @@ def chunk_html_paragraphs(html_content: str, max_chars: int = DEFAULT_MAX_CHUNK_
     return chunks
 
 
+def extract_tail_paragraphs(
+    html_content: str,
+    count: int = 3,
+    token_to_chosen: Optional[Dict[str, str]] = None,
+) -> str:
+    """Return the last `count` block elements from `html_content` as readable continuity context."""
+    if count <= 0 or not html_content.strip():
+        return ""
+
+    soup = BeautifulSoup(html_content, "lxml")
+    container = soup.body if soup.body else soup
+    blocks = [str(child).strip() for child in container.children if str(child).strip()]
+    if not blocks:
+        tail = html_content.strip()
+    else:
+        tail = "\n".join(blocks[-count:])
+
+    if token_to_chosen:
+        tail = _RE_TOKEN.sub(
+            lambda m: token_to_chosen.get(m.group(0), m.group(0)),
+            tail,
+        )
+    return tail
+
+
 def normalize_llm_html(output: str) -> str:
     """Strip markdown fences and ensure output is wrapped in clean `<p>` tags."""
     cleaned = output.strip()
@@ -721,32 +746,13 @@ class ParaphraserService:
         if not chunks:
             raise ValueError("Chapter content is empty.")
 
-        rewritten_chunks: List[str] = []
-        total = len(chunks)
-        for idx, chunk in enumerate(chunks, start=1):
-            if signal.is_set():
-                raise AbortedException()
-
-            chunk_tokens = sorted(set(_RE_TOKEN.findall(chunk)))
-            chunk_ref_map = {t: token_to_chosen[t] for t in chunk_tokens if t in token_to_chosen}
-
-            logger.info(
-                "Paraphrasing chapter %s (chunk %d/%d) via %s/%s",
-                chapter.id,
-                idx,
-                total,
-                cfg["provider"],
-                cfg["model"],
-            )
-            rewritten = self._paraphrase_chunk_with_validation(
-                cfg=cfg,
-                chunk=chunk,
-                ref_map=chunk_ref_map,
-                signal=signal,
-            )
-            rewritten_chunks.append(rewritten)
-
-        merged_locked = "\n".join(rewritten_chunks)
+        merged_locked = self._paraphrase_chunks(
+            cfg=cfg,
+            chunks=chunks,
+            token_to_chosen=token_to_chosen,
+            label=f"chapter {chapter.id}",
+            signal=signal,
+        )
         restored_html = restore_glossary_terms(merged_locked, token_to_pair)
         ctx.files.save_text(out_path, restored_html)
         return restored_html
@@ -785,8 +791,30 @@ class ParaphraserService:
         if not chunks:
             raise ValueError("Merged chapter content is empty.")
 
+        merged_locked = self._paraphrase_chunks(
+            cfg=cfg,
+            chunks=chunks,
+            token_to_chosen=token_to_chosen,
+            label=f"merged chapter {chapter.id}",
+            signal=signal,
+        )
+        restored_html = restore_glossary_terms(merged_locked, token_to_pair)
+        ctx.files.save_text(out_path, restored_html)
+        return restored_html
+
+    def _paraphrase_chunks(
+        self,
+        *,
+        cfg: Dict[str, Any],
+        chunks: List[str],
+        token_to_chosen: Dict[str, str],
+        label: str,
+        signal: Event,
+    ) -> str:
         rewritten_chunks: List[str] = []
+        previous_context = ""
         total = len(chunks)
+
         for idx, chunk in enumerate(chunks, start=1):
             if signal.is_set():
                 raise AbortedException()
@@ -795,8 +823,8 @@ class ParaphraserService:
             chunk_ref_map = {t: token_to_chosen[t] for t in chunk_tokens if t in token_to_chosen}
 
             logger.info(
-                "Paraphrasing merged chapter %s (chunk %d/%d) via %s/%s",
-                chapter.id,
+                "Paraphrasing %s (chunk %d/%d) via %s/%s",
+                label,
                 idx,
                 total,
                 cfg["provider"],
@@ -806,14 +834,17 @@ class ParaphraserService:
                 cfg=cfg,
                 chunk=chunk,
                 ref_map=chunk_ref_map,
+                previous_context=previous_context,
                 signal=signal,
             )
             rewritten_chunks.append(rewritten)
+            previous_context = extract_tail_paragraphs(
+                rewritten,
+                count=3,
+                token_to_chosen=token_to_chosen,
+            )
 
-        merged_locked = "\n".join(rewritten_chunks)
-        restored_html = restore_glossary_terms(merged_locked, token_to_pair)
-        ctx.files.save_text(out_path, restored_html)
-        return restored_html
+        return "\n".join(rewritten_chunks)
 
     def _paraphrase_chunk_with_validation(
         self,
@@ -821,9 +852,14 @@ class ParaphraserService:
         cfg: Dict[str, Any],
         chunk: str,
         ref_map: Dict[str, str],
+        previous_context: str = "",
         signal: Event,
     ) -> str:
-        user_prompt = self._build_user_prompt(chunk, ref_map)
+        user_prompt = self._build_user_prompt(
+            chunk,
+            ref_map,
+            previous_context=previous_context,
+        )
         raw_out = self._call_llm(cfg, cfg["system_prompt"], user_prompt, signal=signal)
         cleaned = normalize_llm_html(raw_out)
         missing = find_missing_tokens(chunk, cleaned)
@@ -856,13 +892,23 @@ class ParaphraserService:
         return cleaned
 
     @staticmethod
-    def _build_user_prompt(chunk: str, ref_map: Dict[str, str]) -> str:
+    def _build_user_prompt(
+        chunk: str,
+        ref_map: Dict[str, str],
+        previous_context: str = "",
+    ) -> str:
         parts: List[str] = []
         if ref_map:
             parts.append(
                 "Glossary term reference map (READ-ONLY — keep the `[[TERM_N]]` tokens verbatim "
                 "in your output; use these values only for grammar, gender, and context):\n"
                 + json.dumps(ref_map, ensure_ascii=False, indent=2)
+            )
+        if previous_context:
+            parts.append(
+                "Previous localized paragraphs (READ-ONLY context for continuity, tone, and "
+                "pronouns — do NOT repeat or include these in your output):\n"
+                + previous_context
             )
         parts.append("Novel excerpt HTML to rewrite:\n" + chunk)
         return "\n\n".join(parts)

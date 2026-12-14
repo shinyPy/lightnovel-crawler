@@ -11,6 +11,7 @@ from lncrawl.exceptions import AbortedException
 from lncrawl.services.paraphraser import (
     PROVIDER_PRESETS,
     ParaphraserService,
+    extract_tail_paragraphs,
     normalize_llm_html,
 )
 
@@ -212,3 +213,65 @@ class TestAgLocalBridgeProvider(unittest.TestCase):
             normalize_llm_html(raw),
             "<p>Line one.</p>\n<p>Line two.</p>",
         )
+
+    def test_extract_tail_paragraphs_resolves_tokens(self):
+        html = (
+            "<p>First paragraph.</p>\n"
+            "<p>Second with [[TERM_0]].</p>\n"
+            "<p>Third paragraph.</p>\n"
+            "<p>Fourth with [[TERM_1]].</p>"
+        )
+        tail = extract_tail_paragraphs(
+            html,
+            count=3,
+            token_to_chosen={"[[TERM_0]]": "Sakura", "[[TERM_1]]": "Academy"},
+        )
+        self.assertNotIn("First paragraph.", tail)
+        self.assertIn("<p>Second with Sakura.</p>", tail)
+        self.assertIn("<p>Third paragraph.</p>", tail)
+        self.assertIn("<p>Fourth with Academy.</p>", tail)
+        self.assertNotIn("[[TERM_", tail)
+
+    def test_build_user_prompt_places_previous_context_above_excerpt(self):
+        prompt_without = self.service._build_user_prompt("<p>New.</p>", {})
+        self.assertNotIn("Previous localized paragraphs", prompt_without)
+
+        prompt_with = self.service._build_user_prompt(
+            "<p>New.</p>",
+            {"[[TERM_0]]": "Sakura"},
+            previous_context="<p>Prev one.</p>\n<p>Prev two.</p>",
+        )
+        prev_idx = prompt_with.index("Previous localized paragraphs")
+        excerpt_idx = prompt_with.index("Novel excerpt HTML to rewrite:")
+        self.assertLess(prev_idx, excerpt_idx)
+        self.assertIn("<p>Prev one.</p>", prompt_with)
+
+    def test_paraphrase_chunks_passes_previous_localized_tail_to_next_chunk(self):
+        prompts: list[str] = []
+
+        def fake_call_llm(cfg, sys_prompt, user_prompt, *, signal):
+            prompts.append(user_prompt)
+            if len(prompts) == 1:
+                return (
+                    "<p>P1.</p>\n<p>P2 with [[TERM_0]].</p>\n"
+                    "<p>P3.</p>\n<p>P4.</p>"
+                )
+            return "<p>Chunk 2 localized.</p>"
+
+        with patch.object(self.service, "_call_llm", side_effect=fake_call_llm):
+            merged = self.service._paraphrase_chunks(
+                cfg=_ag_bridge_cfg(),
+                chunks=["<p>Src1 [[TERM_0]].</p>", "<p>Src2.</p>"],
+                token_to_chosen={"[[TERM_0]]": "Sakura"},
+                label="chapter c1",
+                signal=Event(),
+            )
+
+        self.assertEqual(len(prompts), 2)
+        self.assertNotIn("Previous localized paragraphs", prompts[0])
+        self.assertIn("Previous localized paragraphs", prompts[1])
+        self.assertNotIn("<p>P1.</p>", prompts[1])
+        self.assertIn("<p>P2 with Sakura.</p>", prompts[1])
+        self.assertIn("<p>P3.</p>", prompts[1])
+        self.assertIn("<p>P4.</p>", prompts[1])
+        self.assertIn("<p>Chunk 2 localized.</p>", merged)
