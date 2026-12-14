@@ -23,7 +23,7 @@ from ..models import (
     UpdateRequest,
 )
 from ...services.paraphraser import DEFAULT_SYSTEM_PROMPT, PROVIDER_PRESETS
-from .settings import ParaphraseSettingsUpdateRequest
+from .settings import ParaphraseSettingsUpdateRequest, TranslationSettingsUpdateRequest
 from ..security import ensure_admin, ensure_user
 
 # The root router
@@ -134,11 +134,13 @@ async def get_novel_merged_chapters(
     novel_id: str = Path(),
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=50, le=200),
+    language: Optional[LanguageCode] = Query(default=None),
 ) -> Paginated[MergedChapter]:
     return ctx.merged_chapters.list_page(
         novel_id=novel_id,
         offset=offset,
         limit=limit,
+        language=language,
     )
 
 
@@ -288,6 +290,144 @@ def reset_novel_paraphrase_settings(
     ctx.paraphraser.save_novel_settings(novel_id, None)
     fresh_user = ctx.users.get(user.id)
     return ctx.paraphraser.get_user_settings_public(fresh_user, novel_id=novel_id)
+
+
+@router.get(
+    "/{novel_id}/translation-settings",
+    summary="Get effective Translation settings for a specific novel",
+)
+def get_novel_translation_settings(
+    novel_id: str = Path(),
+    user: User = Security(ensure_user),
+) -> Dict[str, Any]:
+    ctx.novels.get(novel_id)
+    fresh_user = ctx.users.get(user.id)
+    return ctx.paraphraser.get_translation_settings_public(fresh_user, novel_id=novel_id)
+
+
+@router.put(
+    "/{novel_id}/translation-settings",
+    summary="Save per-novel Translation settings override",
+)
+def put_novel_translation_settings(
+    novel_id: str = Path(),
+    user: User = Security(ensure_user),
+    body: TranslationSettingsUpdateRequest = Body(),
+) -> Dict[str, Any]:
+    ctx.novels.get(novel_id)
+    fresh_user = ctx.users.get(user.id)
+    current = ctx.paraphraser.get_translation_settings_raw(fresh_user, novel_id=novel_id)
+
+    engine = body.engine or current["engine"]
+    if engine not in ("auto", "llm", "embedded"):
+        raise HTTPException(status_code=400, detail=f"Unknown translation engine: {engine}")
+
+    mode = body.mode or current["mode"]
+    if mode not in ("localize", "literal"):
+        raise HTTPException(status_code=400, detail=f"Unknown translation mode: {mode}")
+
+    provider = body.provider or current["provider"]
+    if provider not in PROVIDER_PRESETS:
+        raise HTTPException(status_code=400, detail=f"Unknown LLM provider: {provider}")
+    preset = PROVIDER_PRESETS[provider]
+
+    models = dict(current["models"])
+    base_urls = dict(current["base_urls"])
+    if body.model is not None:
+        cleaned_model = body.model.strip()
+        if cleaned_model:
+            models[provider] = cleaned_model
+        else:
+            models.pop(provider, None)
+    if body.base_url is not None:
+        cleaned_url = body.base_url.strip().rstrip("/")
+        if cleaned_url:
+            base_urls[provider] = cleaned_url
+        else:
+            base_urls.pop(provider, None)
+
+    system_prompt = (
+        body.system_prompt.strip()
+        if body.system_prompt is not None
+        else current["system_prompt"]
+    )
+
+    novel_override = {
+        "engine": engine,
+        "mode": mode,
+        "default_target_language": (
+            body.default_target_language
+            if body.default_target_language is not None
+            else current["default_target_language"]
+        ),
+        "inherit_paraphrase_model": (
+            bool(body.inherit_paraphrase_model)
+            if body.inherit_paraphrase_model is not None
+            else current["inherit_paraphrase_model"]
+        ),
+        "auto_extract_glossary": (
+            bool(body.auto_extract_glossary)
+            if body.auto_extract_glossary is not None
+            else current["auto_extract_glossary"]
+        ),
+        "provider": provider,
+        "model": models.get(provider, preset.default_model),
+        "base_url": base_urls.get(provider, preset.default_base_url),
+        "models": models,
+        "base_urls": base_urls,
+        "system_prompt": system_prompt,
+        "temperature": (
+            float(body.temperature) if body.temperature is not None else current["temperature"]
+        ),
+        "max_chunk_chars": (
+            int(body.max_chunk_chars)
+            if body.max_chunk_chars is not None
+            else current["max_chunk_chars"]
+        ),
+    }
+
+    ctx.paraphraser.save_novel_translation_settings(novel_id, novel_override)
+    return ctx.paraphraser.get_translation_settings_public(fresh_user, novel_id=novel_id)
+
+
+@router.delete(
+    "/{novel_id}/translation-settings",
+    summary="Reset a novel's Translation settings back to global defaults",
+)
+def reset_novel_translation_settings(
+    novel_id: str = Path(),
+    user: User = Security(ensure_user),
+) -> Dict[str, Any]:
+    ctx.novels.get(novel_id)
+    ctx.paraphraser.save_novel_translation_settings(novel_id, None)
+    fresh_user = ctx.users.get(user.id)
+    return ctx.paraphraser.get_translation_settings_public(fresh_user, novel_id=novel_id)
+
+
+@router.post(
+    "/{novel_id}/translate",
+    summary="Create a job to translate novel metadata (title, author, synopsis)",
+)
+def translate_novel_metadata(
+    novel_id: str = Path(),
+    user: User = Security(ensure_user),
+    language: LanguageCode = Query(description="Target language code, e.g. 'en', 'id'"),
+    force: bool = Query(default=False, description="Regenerate even if translation exists"),
+):
+    fresh_user = ctx.users.get(user.id)
+    ctx.novels.get(novel_id)
+    try:
+        resolved = ctx.paraphraser.resolve_translation_config(fresh_user, novel_id=novel_id)
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
+
+    if resolved["engine"] == "embedded":
+        if not ctx.config.translator.enabled:
+            raise ServerErrors.translation_disabled
+        if not ctx.tier.translation_enabled(user):
+            raise ServerErrors.tier_not_allowed
+
+    return ctx.jobs.translate_novel(fresh_user, novel_id, language, force=force)
 
 
 @router.get("/{novel_id}/artifacts", summary="Gets latest artifacts")

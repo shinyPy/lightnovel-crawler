@@ -24,7 +24,17 @@ class NovelTranslationHandler(BatchHandler):
             self._set_running()
 
         novel = ctx.novels.get(novel_id)
-        ctx.translator.translate_novel(novel, language, self.signal)
+        force = bool(self.job.extra.get("force", False))
+        try:
+            ctx.translator.translate_novel(
+                novel,
+                language,
+                user=self.user,
+                force=force,
+                signal=self.signal,
+            )
+        except ValueError as err:
+            raise HandlerException(str(err)) from err
 
         if self.job.type != JobType.FULL_NOVEL_TRANSLATION:
             return

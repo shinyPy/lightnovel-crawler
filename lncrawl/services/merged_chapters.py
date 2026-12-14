@@ -8,7 +8,7 @@ import sqlmodel as sq
 
 from ..context import ctx
 from ..core import PageSoup
-from ..dao import Chapter, MergedChapter, User
+from ..dao import Chapter, Job, LanguageCode, MergedChapter, MergedChapterTranslation, User
 from ..exceptions import ServerErrors
 from ..server.models import (
     MergeChaptersPreviewResponse,
@@ -786,6 +786,21 @@ class MergedChapterService:
 
         return created
 
+    def get_translation(
+        self, chapter: MergedChapter, language: LanguageCode
+    ) -> Optional[MergedChapterTranslation]:
+        lang = language.value if isinstance(language, LanguageCode) else str(language)
+        with ctx.db.session() as sess:
+            return sess.exec(
+                sq.select(MergedChapterTranslation)
+                .where(
+                    MergedChapterTranslation.novel_id == chapter.novel_id,
+                    MergedChapterTranslation.merged_serial == chapter.serial,
+                    MergedChapterTranslation.language == lang,
+                )
+                .limit(1)
+            ).first()
+
     def clear(self, novel_id: str) -> int:
         with ctx.db.session() as sess:
             rows = list(
@@ -793,7 +808,23 @@ class MergedChapterService:
                     sq.select(MergedChapter).where(MergedChapter.novel_id == novel_id)
                 ).all()
             )
+            trans_rows = list(
+                sess.exec(
+                    sq.select(MergedChapterTranslation).where(
+                        MergedChapterTranslation.novel_id == novel_id
+                    )
+                ).all()
+            )
             count = len(rows)
+            for t in trans_rows:
+                try:
+                    ctx.files.resolve(t.content_file).unlink(True)
+                    ctx.files.resolve(
+                        MergedChapter.paraphrased_path(t.novel_id, t.merged_serial, t.language)
+                    ).unlink(True)
+                except Exception:
+                    pass
+                sess.delete(t)
             for row in rows:
                 try:
                     ctx.files.resolve(row.content_file).unlink(True)
@@ -811,6 +842,8 @@ class MergedChapterService:
         novel_id: str,
         offset: int = 0,
         limit: int = 50,
+        *,
+        language: Optional[LanguageCode] = None,
     ) -> Paginated[MergedChapter]:
         with ctx.db.session() as sess:
             total = sess.exec(
@@ -827,6 +860,24 @@ class MergedChapterService:
                     .limit(limit)
                 ).all()
             )
+            if language and items:
+                lang = language.value if isinstance(language, LanguageCode) else str(language)
+                serials = [item.serial for item in items]
+                translations = sess.exec(
+                    sq.select(MergedChapterTranslation).where(
+                        MergedChapterTranslation.novel_id == novel_id,
+                        MergedChapterTranslation.language == lang,
+                        sq.col(MergedChapterTranslation.merged_serial).in_(serials),
+                    )
+                ).all()
+                from .paraphraser import strip_plain_html
+
+                title_map = {
+                    t.merged_serial: strip_plain_html(t.chapter_title or "")
+                    for t in translations
+                }
+                for item in items:
+                    item.title = title_map.get(item.serial) or item.title
         return Paginated(total=total, offset=offset, limit=limit, items=items)
 
     def read(
@@ -834,7 +885,9 @@ class MergedChapterService:
         user: User,
         merged_id: str,
         *,
+        language: Optional[LanguageCode] = None,
         version: Optional[str] = None,
+        auto_fetch: bool = True,
     ) -> ReadMergedChapterResponse:
         with ctx.db.session() as sess:
             chapter = sess.get(MergedChapter, merged_id)
@@ -857,36 +910,65 @@ class MergedChapterService:
                 .limit(1)
             ).first()
 
-        novel = ctx.novels.get(chapter.novel_id)
-        paraphrased_path = MergedChapter.paraphrased_path(chapter.novel_id, chapter.serial)
+        novel = ctx.novels.get(chapter.novel_id, language)
+        job: Optional[Job] = None
+        content: Optional[str] = None
+        translation_engine: Optional[str] = None
+        is_localized = False
+
+        if language:
+            translation = self.get_translation(chapter, language)
+            if translation and translation.is_available:
+                from .paraphraser import strip_plain_html
+
+                chapter.title = strip_plain_html(translation.chapter_title or "") or chapter.title
+                content = ctx.files.load_text(translation.content_file)
+                translation_engine = (translation.extra or {}).get("engine")
+                is_localized = bool((translation.extra or {}).get("localized", False))
+            elif auto_fetch and chapter.is_available:
+                fresh_user = ctx.users.get(user.id)
+                translate_job = ctx.jobs.get_chapter_translation_job(
+                    user.id, merged_id, language
+                )
+                if not translate_job:
+                    translate_job = ctx.jobs.translate_merged_chapter(
+                        fresh_user, merged_id, language
+                    )
+                job = translate_job
+        elif chapter.is_available:
+            content = ctx.files.load_text(chapter.content_file)
+
+        paraphrased_path = MergedChapter.paraphrased_path(
+            chapter.novel_id, chapter.serial, language
+        )
         has_paraphrased = ctx.files.exists(paraphrased_path)
         is_paraphrased = False
-
-        content: Optional[str] = None
         if version == "paraphrased" and has_paraphrased:
             content = ctx.files.load_text(paraphrased_path)
             is_paraphrased = True
-        elif chapter.is_available:
-            content = ctx.files.load_text(chapter.content_file)
 
         word_count = chapter.word_count
         if content:
             content = ctx.novels.apply_glossary(
                 chapter.novel_id,
-                None,
+                language,
                 content,
                 keep_tags=True,
             )
             word_count = PageSoup.create(content).word_count()
 
-        paraphrase_job = ctx.jobs.get_chapter_paraphrase_job(user.id, merged_id, None)
+        paraphrase_job = ctx.jobs.get_chapter_paraphrase_job(user.id, merged_id, language)
 
         return ReadMergedChapterResponse(
             novel=novel,
             chapter=chapter,
+            job=job,
             content=content,
             next_id=next_id,
             previous_id=prev_id,
+            language=language,
+            translation_engine=translation_engine,
+            is_localized=is_localized,
             word_count=word_count,
             has_paraphrased=has_paraphrased,
             is_paraphrased=is_paraphrased,

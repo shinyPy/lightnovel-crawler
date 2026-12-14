@@ -18,6 +18,10 @@ class ReadChapterResponse(BaseModel):
         default=None,
         description="Translator engine that produced the current translation (None if original)",
     )
+    is_localized: bool = Field(
+        default=False,
+        description="Whether the current translation was produced in 1-pass AI localize mode",
+    )
     has_paraphrased: bool = Field(
         default=False,
         description="Whether a paraphrased version of this chapter exists",
@@ -83,9 +87,25 @@ class MergeChaptersPreviewResponse(BaseModel):
 class ReadMergedChapterResponse(BaseModel):
     novel: Novel = Field(description="Novel details")
     chapter: MergedChapter = Field(description="Merged chapter details")
+    job: Optional[Job] = Field(
+        default=None,
+        description="Active background translation job for this merged chapter, if any",
+    )
     content: Optional[str] = Field(default=None, description="Merged chapter HTML content")
     next_id: Optional[str] = Field(default=None, description="Next merged chapter id")
     previous_id: Optional[str] = Field(default=None, description="Previous merged chapter id")
+    language: Optional[str] = Field(
+        default=None,
+        description="Current content language code (None if original)",
+    )
+    translation_engine: Optional[str] = Field(
+        default=None,
+        description="Translator engine that produced the current translation (None if original)",
+    )
+    is_localized: bool = Field(
+        default=False,
+        description="Whether the current translation was produced in 1-pass AI localize mode",
+    )
     word_count: int = Field(default=0, description="Word count of the merged content")
     has_paraphrased: bool = Field(
         default=False,
@@ -104,16 +124,32 @@ class ReadMergedChapterResponse(BaseModel):
 class PrepareChapterResponse(BaseModel):
     chapter_id: str = Field(description="Prepared chapter (or merged chapter) id")
     is_available: bool = Field(description="Whether raw chapter content is already downloaded")
+    has_translation: bool = Field(
+        default=False,
+        description="Whether translated content already exists for the requested language",
+    )
+    is_localized: bool = Field(
+        default=False,
+        description="Whether existing or queued translation is 1-pass AI-localized",
+    )
     has_paraphrased: bool = Field(description="Whether paraphrased content already exists")
     fetch_job: Optional[Job] = Field(
         default=None,
         description="Active fetch job if the chapter is being downloaded",
     )
+    translate_job: Optional[Job] = Field(
+        default=None,
+        description="Active or queued translation job (may depend on fetch_job)",
+    )
+    translate_skipped_reason: Optional[str] = Field(
+        default=None,
+        description="Reason translation was skipped (e.g. engine not configured)",
+    )
     paraphrase_job: Optional[Job] = Field(
         default=None,
-        description="Active or queued paraphrase job (may depend on fetch_job)",
+        description="Active or queued paraphrase job (may depend on fetch_job or translate_job)",
     )
     paraphrase_skipped_reason: Optional[str] = Field(
         default=None,
-        description="Reason paraphrasing was skipped (e.g. provider not configured)",
+        description="Reason paraphrasing was skipped (e.g. provider not configured or 1-pass localized)",
     )

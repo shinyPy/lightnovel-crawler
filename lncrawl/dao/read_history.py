@@ -45,6 +45,7 @@ class ReadingProgress(sa.SQLModel, table=True):
     chapter_serial: Optional[int] = sa.Field(default=None)
     chapter_title: Optional[str] = sa.Field(default=None)
     version: str = sa.Field(default="paraphrased")
+    language: Optional[str] = sa.Field(default=None)
     block_index: int = sa.Field(default=0)
     block_offset_ratio: float = sa.Field(default=0.0)
     scroll_percent: float = sa.Field(default=0.0)

@@ -42,7 +42,8 @@ class Chapter(BaseTable, table=True):
     ) -> str:
         """Paraphrased content file path, stored separately from the original."""
         if language:
-            return f"novels/{novel_id}/chapters/{serial:06}.{language}.paraphrased.zst"
+            lang = language.value if hasattr(language, "value") else str(language)
+            return f"novels/{novel_id}/chapters/{serial:06}.{lang}.paraphrased.zst"
         return f"novels/{novel_id}/chapters/{serial:06}.paraphrased.zst"
 
     @computed_field  # type: ignore[misc]
@@ -126,8 +127,13 @@ class MergedChapter(BaseTable, table=True):
         return f"novels/{novel_id}/merged/{serial:06}.zst"
 
     @staticmethod
-    def paraphrased_path(novel_id: str, serial: int) -> str:
+    def paraphrased_path(
+        novel_id: str, serial: int, language: Optional[str] = None
+    ) -> str:
         """Paraphrased merged chapter content file path."""
+        if language:
+            lang = language.value if hasattr(language, "value") else str(language)
+            return f"novels/{novel_id}/merged/{serial:06}.{lang}.paraphrased.zst"
         return f"novels/{novel_id}/merged/{serial:06}.paraphrased.zst"
 
     @computed_field  # type: ignore[misc]
@@ -147,3 +153,34 @@ class MergedChapter(BaseTable, table=True):
     def has_paraphrased(self) -> bool:
         """Paraphrased merged content file is available"""
         return ctx.files.exists(MergedChapter.paraphrased_path(self.novel_id, self.serial))
+
+
+class MergedChapterTranslation(BaseTable, table=True):
+    __tablename__ = "merged_chapter_translations"  # type: ignore
+    __table_args__ = (
+        sa.UniqueConstraint("novel_id", "merged_serial", "language"),
+        sa.Index(
+            "ix_merged_chapter_translation_lookup",
+            "novel_id",
+            "merged_serial",
+            "language",
+        ),
+    )
+
+    novel_id: str = sa.Field(foreign_key="novels.id", ondelete="CASCADE")
+    merged_serial: int = sa.Field(description="Merged chapter serial number within the novel")
+    language: str = sa.Field(description="Target language code, e.g. 'en', 'id'")
+    chapter_title: str = sa.Field(description="Translated title of the merged chapter")
+    content_hash: str = sa.Field(description="SHA256 of merged original content for cache invalidation")
+
+    @computed_field  # type: ignore[misc]
+    @property
+    def content_file(self) -> str:
+        """Translated merged chapter content file path"""
+        return f"novels/{self.novel_id}/merged/{self.merged_serial:06}.{self.language}.zst"
+
+    @computed_field  # type: ignore[misc]
+    @property
+    def is_available(self) -> bool:
+        """Translated merged chapter content file is available"""
+        return ctx.files.exists(self.content_file)

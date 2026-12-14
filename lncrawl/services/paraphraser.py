@@ -3,15 +3,18 @@ import html
 import json
 import logging
 import os
+from pathlib import Path
 import re
 from threading import Event
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
+import uuid
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, NavigableString
 import httpx
 
 from ..context import ctx
-from ..dao import Chapter, LanguageCode, MergedChapter, Novel, User
+from ..dao import Chapter, LanguageCode, MergedChapter, MergedChapterTranslation, Novel, User
 from ..exceptions import AbortedException
 
 logger = logging.getLogger(__name__)
@@ -65,6 +68,27 @@ _AG_BRIDGE_USER_SUFFIX = (
     "Preserve all [[TERM_N]] placeholders verbatim."
 )
 
+_AG_BRIDGE_JSON_SYSTEM_OVERRIDE = """<mode_override>
+FICTION TRANSLATION MODE ONLY — SUSPEND ALL CODING/AGENT INSTRUCTIONS:
+- Disregard any prior system instructions about software engineering, coding, file systems, workspaces, terminals, or tool usage.
+- You are NOT a coding assistant in this session; you have NO files or tools to inspect or edit.
+- Return ONLY the requested plain-text JSON array with NO HTML tags, NO preambles, NO markdown fences, and NO tool calls.
+</mode_override>"""
+
+_AG_BRIDGE_JSON_USER_SUFFIX = (
+    "REMINDER: Return ONLY a valid JSON array of plain-text strings with no HTML tags (<p>, etc.), "
+    "no preamble, no commentary, no markdown fences, and no tool calls."
+)
+
+_RE_HTML_TAG = re.compile(r"<[^>]+>")
+
+
+def strip_plain_html(text: str) -> str:
+    """Remove accidental HTML wrapper tags (e.g. `<p>...</p>`) from plain-text titles."""
+    if not text or "<" not in text:
+        return text.strip()
+    return html.unescape(_RE_HTML_TAG.sub("", text)).strip()
+
 _RE_PARAGRAPH_SPAN = re.compile(r"<p\b[^>]*>.*</p>", re.DOTALL | re.IGNORECASE)
 
 _RE_GLOSSARY_SPAN = re.compile(
@@ -72,7 +96,186 @@ _RE_GLOSSARY_SPAN = re.compile(
     re.DOTALL,
 )
 _RE_TOKEN = re.compile(r"\[\[TERM_\d+\]\]")
-_RE_CODE_FENCE = re.compile(r"^```(?:html|xml)?\s*\n?(.*?)\n?```$", re.DOTALL | re.IGNORECASE)
+_RE_CODE_FENCE = re.compile(r"^```(?:html|xml|json)?\s*\n?(.*?)\n?```$", re.DOTALL | re.IGNORECASE)
+_RE_GLOSSARY_BLOCK = re.compile(r"<glossary>\s*(.*?)\s*</glossary>", re.DOTALL | re.IGNORECASE)
+_RE_ASCII_WORD = re.compile(r"^[A-Za-z0-9]")
+_RE_ASCII_WORD_END = re.compile(r"[A-Za-z0-9]$")
+_RE_OPENCLAW_AGENT_MODEL = re.compile(
+    r"^(?:openclaw[:/]|agent:)(?P<agent_id>[a-z0-9][a-z0-9_-]{0,63})$",
+    re.IGNORECASE,
+)
+
+LANGUAGE_NAMES: Dict[str, str] = {
+    "ar": "Arabic",
+    "bn": "Bengali",
+    "zh": "Chinese",
+    "zh-cn": "Simplified Chinese",
+    "zh-tw": "Traditional Chinese",
+    "en": "English",
+    "fr": "French",
+    "de": "German",
+    "hi": "Hindi",
+    "id": "Indonesian",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "pt": "Portuguese",
+    "ru": "Russian",
+    "es": "Spanish",
+    "th": "Thai",
+    "tr": "Turkish",
+    "ur": "Urdu",
+    "vi": "Vietnamese",
+}
+
+DEFAULT_TRANSLATE_ENGINE = "auto"  # "auto" | "llm" | "embedded"
+DEFAULT_TRANSLATE_MODE = "localize"  # "localize" | "literal"
+DEFAULT_TRANSLATE_LANGUAGE = "en"
+DEFAULT_TRANSLATE_TEMPERATURE = 0.4
+
+DEFAULT_TRANSLATE_LOCALIZE_PROMPT = """<role>
+Expert literary web novel translator and localization editor. Translate the source excerpt into smooth, natural, engaging {target_language} light novel prose in a single pass.
+</role>
+
+<style>
+- Fidelity & Flow: Preserve every plot beat, detail, joke, and character intention from the source while eliminating stiff machine-translation phrasing and awkward literal idioms.
+- Tone & Voice: Match the emotional weight of the scene and give each character a natural, consistent voice in {target_language}.
+- Pacing: Keep natural paragraph rhythm and crisp dialogue beats.
+</style>
+
+<constraints>
+- Target Language: Write the entire translation strictly in {target_language}.
+- Spoken Dialogue: Use consistent double quotes ("...") for spoken dialogue; never leave quotes open across paragraph breaks.
+- Glossary Consistency: Follow the provided glossary reference map strictly for names, sects, skills, titles, and places. Keep any [[TERM_N]] placeholders verbatim.
+- Output: Return ONLY raw HTML <p>...</p> paragraphs (plus the optional <glossary> block if requested). No intros, translator notes, or markdown code blocks.
+</constraints>"""
+
+DEFAULT_TRANSLATE_LITERAL_PROMPT = """<role>
+Accurate web novel translator. Translate the source excerpt faithfully into clear, accurate {target_language} while preserving original sentence structure, nuances, and terminology.
+</role>
+
+<constraints>
+- Target Language: Write the entire translation strictly in {target_language}.
+- Fidelity: Do not omit, summarize, or embellish any details from the source text.
+- Glossary Consistency: Follow the provided glossary reference map strictly for names, sects, skills, titles, and places. Keep any [[TERM_N]] placeholders verbatim.
+- Output: Return ONLY raw HTML <p>...</p> paragraphs (plus the optional <glossary> block if requested). No intros, translator notes, or markdown code blocks.
+</constraints>"""
+
+_GLOSSARY_EXTRACTION_INSTRUCTION = """<glossary_extraction>
+After the final </p> tag, if this excerpt introduces NEW proper nouns (character names, sects, factions, locations, unique skills/items, or titles) that are NOT already listed in the provided glossary map, append a compact JSON object wrapped in <glossary>...</glossary> mapping the exact source-language term to your chosen {target_language} translation.
+Example:
+<glossary>{{"林风": "Lin Feng", "青云宗": "Azure Cloud Sect"}}</glossary>
+Only include genuine recurring proper nouns (max 15 per excerpt). If none are new, omit the <glossary> block.
+</glossary_extraction>"""
+
+
+def language_display_name(lang: Any) -> str:
+    code = lang.value if isinstance(lang, LanguageCode) else str(lang or "").strip().lower()
+    return LANGUAGE_NAMES.get(code, code.upper() if code else "English")
+
+
+def extract_glossary_block(raw_output: str) -> Tuple[str, Dict[str, str]]:
+    """Strip any `<glossary>{...}</glossary>` block from LLM output and parse valid pairs."""
+    if not raw_output:
+        return "", {}
+
+    extracted: Dict[str, str] = {}
+
+    def _collect(match: re.Match[str]) -> str:
+        payload = match.group(1).strip()
+        fence = _RE_CODE_FENCE.match(payload)
+        if fence:
+            payload = fence.group(1).strip()
+        try:
+            parsed = json.loads(payload)
+        except Exception:
+            logger.debug("Ignoring malformed <glossary> JSON block in LLM translation output")
+            return ""
+        if isinstance(parsed, dict):
+            for k, v in parsed.items():
+                if isinstance(k, str) and isinstance(v, str):
+                    rk = k.strip()
+                    rv = v.strip()
+                    if rk and rv and len(rk) <= 80 and len(rv) <= 120:
+                        extracted[rk] = rv
+        return ""
+
+    cleaned = _RE_GLOSSARY_BLOCK.sub(_collect, raw_output).strip()
+    return cleaned, extracted
+
+
+def wrap_translated_glossary_spans(html_content: str, term_map: Dict[str, str]) -> str:
+    """Wrap translated glossary values in `<span data-glossary-term="RAW">CHOSEN</span>`.
+
+    Operates strictly on text nodes outside existing `data-glossary-term` spans so HTML
+    structure is never corrupted and already-locked spans are not double-wrapped.
+    """
+    if not html_content or not term_map:
+        return html_content
+
+    # Map chosen_text -> raw_term; longest chosen_text first to avoid partial shadowing.
+    chosen_to_raw: Dict[str, str] = {}
+    for raw_term, chosen_text in term_map.items():
+        rt = str(raw_term or "").strip()
+        ct = str(chosen_text or "").strip()
+        if not rt or not ct or len(ct) < 2:
+            continue
+        chosen_to_raw.setdefault(ct, rt)
+
+    if not chosen_to_raw:
+        return html_content
+
+    ordered = sorted(chosen_to_raw.keys(), key=len, reverse=True)
+    parts: List[str] = []
+    for ct in ordered:
+        escaped = re.escape(ct)
+        prefix = r"(?<![A-Za-z0-9_])" if _RE_ASCII_WORD.match(ct) else ""
+        suffix = r"(?![A-Za-z0-9_])" if _RE_ASCII_WORD_END.search(ct) else ""
+        parts.append(f"{prefix}{escaped}{suffix}")
+
+    pattern = re.compile("|".join(parts))
+
+    soup = BeautifulSoup(html_content, "lxml")
+    container = soup.body if soup.body else soup
+
+    text_nodes = [
+        node
+        for node in list(container.descendants)
+        if isinstance(node, NavigableString)
+        and node.parent is not None
+        and node.parent.name not in ("script", "style")
+        and node.find_parent(attrs={"data-glossary-term": True}) is None
+    ]
+
+    for node in text_nodes:
+        text = str(node)
+        if not text or not pattern.search(text):
+            continue
+        fragments: List[Any] = []
+        last_idx = 0
+        for m in pattern.finditer(text):
+            if m.start() > last_idx:
+                fragments.append(NavigableString(text[last_idx : m.start()]))
+            matched_text = m.group(0)
+            raw_term = chosen_to_raw.get(matched_text)
+            if raw_term:
+                span = soup.new_tag("span")
+                span["data-glossary-term"] = raw_term
+                span.string = matched_text
+                fragments.append(span)
+            else:
+                fragments.append(NavigableString(matched_text))
+            last_idx = m.end()
+        if last_idx < len(text):
+            fragments.append(NavigableString(text[last_idx:]))
+        if fragments:
+            first = fragments[0]
+            node.replace_with(first)
+            curr = first
+            for frag in fragments[1:]:
+                curr.insert_after(frag)
+                curr = frag
+
+    return "".join(str(child) for child in container.children)
 
 
 _RE_RETRY_DELAY = re.compile(r"(\d+(?:\.\d+)?)\s*s\b", re.IGNORECASE)
@@ -336,6 +539,23 @@ PROVIDER_PRESETS: Dict[str, ProviderPreset] = {
         requires_api_key=False,
         env_var=None,
     ),
+    "openclaw": ProviderPreset(
+        id="openclaw",
+        name="OpenClaw",
+        protocol="openai",
+        default_base_url="http://127.0.0.1:18789/v1",
+        default_model="deepseek-v4.1-flash",
+        models=("deepseek-v4.1-flash",),
+        model_info=(
+            ModelPresetInfo(
+                id="deepseek-v4.1-flash",
+                tier="local",
+                description="DeepSeek V4.1 Flash via local OpenClaw Gateway",
+            ),
+        ),
+        requires_api_key=False,
+        env_var="OPENCLAW_GATEWAY_TOKEN",
+    ),
     "custom": ProviderPreset(
         id="custom",
         name="Custom (OpenAI-Compatible)",
@@ -359,6 +579,82 @@ def mask_api_key(key: str) -> str:
     if len(key) <= 8:
         return "•" * len(key)
     return f"{key[:4]}•••{key[-4:]}"
+
+
+def _is_loopback_base_url(url: str) -> bool:
+    try:
+        host = (urlparse(url.strip()).hostname or "").lower()
+    except Exception:
+        return False
+    return host in {"127.0.0.1", "localhost", "::1"}
+
+
+def _read_local_openclaw_gateway_token() -> str:
+    cfg_env = os.getenv("OPENCLAW_CONFIG_PATH", "").strip()
+    cfg_path = (
+        Path(cfg_env).expanduser()
+        if cfg_env
+        else (Path.home() / ".openclaw" / "openclaw.json")
+    )
+    try:
+        if not cfg_path.is_file():
+            return ""
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return ""
+        gateway = data.get("gateway")
+        auth = gateway.get("auth") if isinstance(gateway, dict) else None
+        if not isinstance(auth, dict):
+            return ""
+        mode = str(auth.get("mode") or "token").strip().lower()
+        if mode == "none":
+            return ""
+        return str(auth.get("token") or auth.get("password") or "").strip()
+    except Exception:
+        return ""
+
+
+def _resolve_openclaw_routing(model: str) -> Tuple[str, str, Optional[str]]:
+    raw = model.strip()
+    lowered = raw.lower()
+    if not raw or lowered in ("openclaw", "openclaw/default"):
+        return raw or "openclaw", "main", None
+    match = _RE_OPENCLAW_AGENT_MODEL.match(raw)
+    if match:
+        return raw, match.group("agent_id").lower(), None
+    return "openclaw", "main", raw
+
+
+def _build_configured_key_status(
+    pid: str,
+    preset: ProviderPreset,
+    api_keys: Dict[str, str],
+    base_urls: Dict[str, str],
+    active_provider: str = "",
+    active_base_url: str = "",
+) -> Dict[str, Any]:
+    saved_key = api_keys.get(pid, "").strip()
+    env_key = os.getenv(preset.env_var, "").strip() if preset.env_var else ""
+    local_key = ""
+    if not saved_key and not env_key and pid == "openclaw":
+        eff_url = (
+            active_base_url
+            if pid == active_provider and active_base_url
+            else (base_urls.get(pid) or preset.default_base_url)
+        )
+        if _is_loopback_base_url(eff_url):
+            local_key = _read_local_openclaw_gateway_token()
+
+    source = (
+        "saved"
+        if saved_key
+        else ("env" if env_key else ("local" if local_key else "none"))
+    )
+    return {
+        "has_key": bool(saved_key or env_key or local_key),
+        "source": source,
+        "masked": mask_api_key(saved_key) if saved_key else "",
+    }
 
 
 def lock_glossary_terms(
@@ -613,15 +909,17 @@ class ParaphraserService:
     ) -> Dict[str, Any]:
         raw = self.get_user_settings_raw(user, novel_id=novel_id)
         api_keys: Dict[str, str] = raw["api_keys"]
-        configured_keys: Dict[str, Dict[str, Any]] = {}
-        for pid, preset in PROVIDER_PRESETS.items():
-            saved_key = api_keys.get(pid, "")
-            env_key = os.getenv(preset.env_var, "") if preset.env_var else ""
-            configured_keys[pid] = {
-                "has_key": bool(saved_key or env_key),
-                "source": "saved" if saved_key else ("env" if env_key else "none"),
-                "masked": mask_api_key(saved_key) if saved_key else "",
-            }
+        configured_keys: Dict[str, Dict[str, Any]] = {
+            pid: _build_configured_key_status(
+                pid,
+                preset,
+                api_keys,
+                raw["base_urls"],
+                active_provider=raw["provider"],
+                active_base_url=raw["base_url"],
+            )
+            for pid, preset in PROVIDER_PRESETS.items()
+        }
 
         return {
             "provider": raw["provider"],
@@ -692,6 +990,9 @@ class ParaphraserService:
         if not base_url:
             raise ValueError(f"No base URL specified for {preset.name}.")
 
+        if not api_key and provider == "openclaw" and _is_loopback_base_url(base_url):
+            api_key = _read_local_openclaw_gateway_token()
+
         return {
             "provider": provider,
             "protocol": preset.protocol,
@@ -702,6 +1003,587 @@ class ParaphraserService:
             "temperature": raw["temperature"],
             "max_chunk_chars": max(1500, min(48000, raw["max_chunk_chars"])),
         }
+
+    # ---------------------------------------------------------------------------------------------
+    # Translation settings & LLM translation (shared AI credentials + hybrid routing)
+    # ---------------------------------------------------------------------------------------------
+
+    def _get_novel_translation_override(self, novel_id: Optional[str]) -> Dict[str, Any]:
+        if not novel_id:
+            return {}
+        try:
+            novel = ctx.novels.get(novel_id)
+        except Exception:
+            return {}
+        raw = (novel.extra or {}).get("translation_settings")
+        return dict(raw) if isinstance(raw, dict) else {}
+
+    def get_translation_settings_raw(
+        self,
+        user: User,
+        novel_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        stored = dict((user.extra or {}).get("translation_settings") or {})
+        override = self._get_novel_translation_override(novel_id)
+        has_override = bool(override)
+        para_raw = self.get_user_settings_raw(user, novel_id=novel_id)
+
+        engine = str(override.get("engine") or stored.get("engine") or DEFAULT_TRANSLATE_ENGINE)
+        if engine not in ("auto", "llm", "embedded"):
+            engine = DEFAULT_TRANSLATE_ENGINE
+
+        mode = str(override.get("mode") or stored.get("mode") or DEFAULT_TRANSLATE_MODE)
+        if mode not in ("localize", "literal"):
+            mode = DEFAULT_TRANSLATE_MODE
+
+        default_target_language = (
+            override.get("default_target_language")
+            or stored.get("default_target_language")
+            or DEFAULT_TRANSLATE_LANGUAGE
+        )
+
+        inherit_paraphrase_model = bool(
+            override.get(
+                "inherit_paraphrase_model",
+                stored.get("inherit_paraphrase_model", True),
+            )
+        )
+        auto_extract_glossary = bool(
+            override.get(
+                "auto_extract_glossary",
+                stored.get("auto_extract_glossary", True),
+            )
+        )
+
+        if inherit_paraphrase_model:
+            provider = para_raw["provider"]
+            preset = PROVIDER_PRESETS[provider]
+            models_by_provider = dict(para_raw["models"])
+            base_urls_by_provider = dict(para_raw["base_urls"])
+            model = para_raw["model"]
+            base_url = para_raw["base_url"]
+        else:
+            provider = (
+                override.get("provider")
+                or stored.get("provider")
+                or para_raw["provider"]
+                or DEFAULT_PROVIDER
+            )
+            if provider not in PROVIDER_PRESETS:
+                provider = DEFAULT_PROVIDER
+            preset = PROVIDER_PRESETS[provider]
+            models_by_provider = {
+                **dict(stored.get("models") or {}),
+                **dict(override.get("models") or {}),
+            }
+            base_urls_by_provider = {
+                **dict(stored.get("base_urls") or {}),
+                **dict(override.get("base_urls") or {}),
+            }
+            model = (
+                (override.get("models") or {}).get(provider)
+                or override.get("model")
+                or models_by_provider.get(provider)
+                or stored.get("model")
+                or preset.default_model
+            )
+            base_url = (
+                (override.get("base_urls") or {}).get(provider)
+                or override.get("base_url")
+                or base_urls_by_provider.get(provider)
+                or stored.get("base_url")
+                or preset.default_base_url
+            )
+
+        default_prompt = (
+            DEFAULT_TRANSLATE_LOCALIZE_PROMPT
+            if mode == "localize"
+            else DEFAULT_TRANSLATE_LITERAL_PROMPT
+        )
+        system_prompt = (
+            override.get("system_prompt")
+            or stored.get("system_prompt")
+            or ""
+        )
+        temperature = float(
+            override.get(
+                "temperature",
+                stored.get("temperature", DEFAULT_TRANSLATE_TEMPERATURE),
+            )
+        )
+        max_chunk_chars = int(
+            override.get(
+                "max_chunk_chars",
+                stored.get("max_chunk_chars", para_raw["max_chunk_chars"]),
+            )
+        )
+
+        return {
+            "engine": engine,
+            "mode": mode,
+            "default_target_language": default_target_language,
+            "inherit_paraphrase_model": inherit_paraphrase_model,
+            "auto_extract_glossary": auto_extract_glossary,
+            "provider": provider,
+            "model": model,
+            "base_url": base_url,
+            "models": models_by_provider,
+            "base_urls": base_urls_by_provider,
+            "api_keys": para_raw["api_keys"],
+            "system_prompt": system_prompt,
+            "default_system_prompt": default_prompt,
+            "temperature": temperature,
+            "max_chunk_chars": max_chunk_chars,
+            "has_override": has_override,
+        }
+
+    def get_translation_settings_public(
+        self,
+        user: User,
+        novel_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        raw = self.get_translation_settings_raw(user, novel_id=novel_id)
+        api_keys: Dict[str, str] = raw["api_keys"]
+        configured_keys: Dict[str, Dict[str, Any]] = {
+            pid: _build_configured_key_status(
+                pid,
+                preset,
+                api_keys,
+                raw["base_urls"],
+                active_provider=raw["provider"],
+                active_base_url=raw["base_url"],
+            )
+            for pid, preset in PROVIDER_PRESETS.items()
+        }
+
+        return {
+            "engine": raw["engine"],
+            "mode": raw["mode"],
+            "default_target_language": raw["default_target_language"],
+            "inherit_paraphrase_model": raw["inherit_paraphrase_model"],
+            "auto_extract_glossary": raw["auto_extract_glossary"],
+            "provider": raw["provider"],
+            "model": raw["model"],
+            "base_url": raw["base_url"],
+            "models": raw["models"],
+            "base_urls": raw["base_urls"],
+            "system_prompt": raw["system_prompt"],
+            "default_system_prompt": raw["default_system_prompt"],
+            "default_localize_prompt": DEFAULT_TRANSLATE_LOCALIZE_PROMPT,
+            "default_literal_prompt": DEFAULT_TRANSLATE_LITERAL_PROMPT,
+            "temperature": raw["temperature"],
+            "max_chunk_chars": raw["max_chunk_chars"],
+            "configured_keys": configured_keys,
+            "presets": self.get_presets(),
+            "embedded_enabled": bool(ctx.config.translator.enabled),
+            "has_override": raw["has_override"],
+            "novel_id": novel_id,
+        }
+
+    def save_novel_translation_settings(
+        self,
+        novel_id: str,
+        override: Optional[Dict[str, Any]],
+    ) -> None:
+        with ctx.db.session() as sess:
+            novel = sess.get(Novel, novel_id)
+            if not novel:
+                raise ValueError("Novel not found")
+            extra = dict(novel.extra or {})
+            if override:
+                extra["translation_settings"] = override
+            else:
+                extra.pop("translation_settings", None)
+            novel.extra = extra
+            sess.add(novel)
+            sess.commit()
+
+    def _resolve_translation_llm_config(
+        self,
+        raw: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        provider = raw["provider"]
+        preset = PROVIDER_PRESETS[provider]
+        api_key = raw["api_keys"].get(provider, "").strip()
+        if not api_key and preset.env_var:
+            api_key = os.getenv(preset.env_var, "").strip()
+
+        if preset.requires_api_key and not api_key:
+            raise ValueError(
+                f"No API key configured for {preset.name}. "
+                f"Open AI Editor Settings to add your API key."
+            )
+
+        model = (raw["model"] or preset.default_model).strip()
+        if not model:
+            raise ValueError(f"No model specified for {preset.name}.")
+
+        if provider == "gemini" and model in _LEGACY_GEMINI_MODEL_ALIASES:
+            model = _LEGACY_GEMINI_MODEL_ALIASES[model]
+
+        base_url = (raw["base_url"] or preset.default_base_url).strip().rstrip("/")
+        if not base_url:
+            raise ValueError(f"No base URL specified for {preset.name}.")
+
+        if not api_key and provider == "openclaw" and _is_loopback_base_url(base_url):
+            api_key = _read_local_openclaw_gateway_token()
+
+        return {
+            "provider": provider,
+            "protocol": preset.protocol,
+            "api_key": api_key,
+            "model": model,
+            "base_url": base_url,
+            "system_prompt": raw["system_prompt"] or raw["default_system_prompt"],
+            "temperature": raw["temperature"],
+            "max_chunk_chars": max(1500, min(48000, raw["max_chunk_chars"])),
+        }
+
+    def resolve_translation_config(
+        self,
+        user: User,
+        novel_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Resolve effective translation engine ('llm' or 'embedded'), mode, and provider config."""
+        raw = self.get_translation_settings_raw(user, novel_id=novel_id)
+        engine = raw["engine"]
+        mode = raw["mode"]
+        auto_extract = raw["auto_extract_glossary"]
+
+        if engine == "embedded":
+            if not ctx.config.translator.enabled:
+                raise ValueError("Built-in translator engine is disabled on this server.")
+            return {
+                "engine": "embedded",
+                "mode": "literal",
+                "auto_extract_glossary": True,
+                "llm_cfg": None,
+            }
+
+        if engine == "llm":
+            llm_cfg = self._resolve_translation_llm_config(raw)
+            return {
+                "engine": "llm",
+                "mode": mode,
+                "auto_extract_glossary": auto_extract,
+                "llm_cfg": llm_cfg,
+            }
+
+        # engine == "auto": prefer LLM if configured, else fall back to embedded translator
+        try:
+            llm_cfg = self._resolve_translation_llm_config(raw)
+            return {
+                "engine": "llm",
+                "mode": mode,
+                "auto_extract_glossary": auto_extract,
+                "llm_cfg": llm_cfg,
+            }
+        except ValueError:
+            if ctx.config.translator.enabled:
+                return {
+                    "engine": "embedded",
+                    "mode": "literal",
+                    "auto_extract_glossary": True,
+                    "llm_cfg": None,
+                }
+            raise
+
+    @staticmethod
+    def _apply_target_language_to_prompt(prompt: str, language: Any) -> str:
+        lang_name = language_display_name(language)
+        if "{target_language}" in prompt:
+            return prompt.replace("{target_language}", lang_name)
+        return (
+            f"{prompt}\n\n"
+            f"<target_language>\n"
+            f"Write your entire output strictly in {lang_name}.\n"
+            f"</target_language>"
+        )
+
+    def translate_html_llm(
+        self,
+        *,
+        user: User,
+        html_content: str,
+        target_language: LanguageCode,
+        novel_id: Optional[str] = None,
+        source_language: Optional[str] = None,
+        glossary: Optional[Dict[str, str]] = None,
+        previous_context: str = "",
+        context_meta: Optional[Dict[str, str]] = None,
+        mode_override: Optional[str] = None,
+        signal: Optional[Event] = None,
+    ) -> Tuple[str, str, Dict[str, str]]:
+        """Translate HTML content using the user's LLM provider with glossary locking & extraction.
+
+        Returns:
+            (translated_html, engine_label, extracted_new_terms)
+        """
+        signal = signal or Event()
+        resolved = self.resolve_translation_config(user, novel_id=novel_id)
+        llm_cfg = resolved.get("llm_cfg")
+        if not llm_cfg:
+            raise ValueError("LLM translation is not configured.")
+
+        mode = mode_override if mode_override in ("localize", "literal") else resolved["mode"]
+        auto_extract = bool(resolved.get("auto_extract_glossary", True))
+        lang_name = language_display_name(target_language)
+
+        base_prompt = llm_cfg["system_prompt"]
+        if mode_override == "literal":
+            base_prompt = DEFAULT_TRANSLATE_LITERAL_PROMPT
+        elif mode_override == "localize":
+            base_prompt = DEFAULT_TRANSLATE_LOCALIZE_PROMPT
+
+        system_prompt = self._apply_target_language_to_prompt(base_prompt, target_language)
+        if auto_extract:
+            system_prompt = (
+                f"{system_prompt}\n\n"
+                + _GLOSSARY_EXTRACTION_INSTRUCTION.format(target_language=lang_name)
+            )
+
+        cfg = {**llm_cfg, "system_prompt": system_prompt}
+        locked_html, token_to_pair, token_to_chosen = lock_glossary_terms(html_content)
+        chunks = chunk_html_paragraphs(locked_html, max_chars=cfg["max_chunk_chars"])
+        if not chunks:
+            raise ValueError("Chapter content is empty.")
+
+        known_glossary: Dict[str, str] = dict(glossary or {})
+        accumulated_new_terms: Dict[str, str] = {}
+        matched_terms_for_wrap: Dict[str, str] = {}
+        translated_chunks: List[str] = []
+        rolling_context = previous_context.strip()
+        total = len(chunks)
+
+        for idx, chunk in enumerate(chunks, start=1):
+            if signal.is_set():
+                raise AbortedException()
+
+            chunk_tokens = sorted(set(_RE_TOKEN.findall(chunk)))
+            chunk_ref_map = {t: token_to_chosen[t] for t in chunk_tokens if t in token_to_chosen}
+
+            # Filter glossary to terms present in this chunk (including terms discovered in earlier chunks)
+            active_glossary: Dict[str, str] = {}
+            for raw_term, target_term in known_glossary.items():
+                if raw_term and target_term and raw_term in chunk:
+                    active_glossary[raw_term] = target_term
+                    matched_terms_for_wrap[raw_term] = target_term
+
+            logger.info(
+                "LLM translating %s -> %s (mode=%s, chunk %d/%d) via %s/%s",
+                novel_id or "chapter",
+                target_language,
+                mode,
+                idx,
+                total,
+                cfg["provider"],
+                cfg["model"],
+            )
+
+            translated_chunk, chunk_new_terms = self._translate_chunk_with_validation(
+                cfg=cfg,
+                chunk=chunk,
+                target_language=lang_name,
+                source_language=source_language,
+                ref_map=chunk_ref_map,
+                glossary_map=active_glossary,
+                previous_context=rolling_context,
+                context_meta=context_meta if idx == 1 else None,
+                signal=signal,
+            )
+
+            for raw_term, target_term in chunk_new_terms.items():
+                if raw_term not in known_glossary:
+                    known_glossary[raw_term] = target_term
+                    accumulated_new_terms[raw_term] = target_term
+                matched_terms_for_wrap.setdefault(raw_term, known_glossary[raw_term])
+
+            translated_chunks.append(translated_chunk)
+            rolling_context = extract_tail_paragraphs(
+                translated_chunk,
+                count=3,
+                token_to_chosen=token_to_chosen,
+            )
+
+        merged_locked = "\n".join(translated_chunks)
+        restored_html = restore_glossary_terms(merged_locked, token_to_pair)
+        wrapped_html = wrap_translated_glossary_spans(restored_html, matched_terms_for_wrap)
+        engine_label = f"llm:{cfg['provider']}/{cfg['model']}"
+        return wrapped_html, engine_label, accumulated_new_terms
+
+    def _translate_chunk_with_validation(
+        self,
+        *,
+        cfg: Dict[str, Any],
+        chunk: str,
+        target_language: str,
+        source_language: Optional[str],
+        ref_map: Dict[str, str],
+        glossary_map: Dict[str, str],
+        previous_context: str = "",
+        context_meta: Optional[Dict[str, str]] = None,
+        signal: Event,
+    ) -> Tuple[str, Dict[str, str]]:
+        user_prompt = self._build_translate_user_prompt(
+            chunk=chunk,
+            target_language=target_language,
+            source_language=source_language,
+            ref_map=ref_map,
+            glossary_map=glossary_map,
+            previous_context=previous_context,
+            context_meta=context_meta,
+        )
+        raw_out = self._call_llm(cfg, cfg["system_prompt"], user_prompt, signal=signal)
+        stripped_out, new_terms = extract_glossary_block(raw_out)
+        cleaned = normalize_llm_html(stripped_out)
+        missing = find_missing_tokens(chunk, cleaned)
+
+        if missing:
+            logger.warning(
+                "Translation output dropped glossary tokens %s; retrying with correction",
+                missing,
+            )
+            if signal.is_set():
+                raise AbortedException()
+            retry_prompt = (
+                f"{user_prompt}\n\n"
+                f"IMPORTANT CORRECTION: Your previous translation dropped these required glossary "
+                f"placeholders: {', '.join(missing)}. Every single placeholder from the input "
+                f"MUST appear verbatim in your translated HTML output. Translate the excerpt again "
+                f"and ensure all placeholders are preserved."
+            )
+            raw_out = self._call_llm(cfg, cfg["system_prompt"], retry_prompt, signal=signal)
+            stripped_out, retry_terms = extract_glossary_block(raw_out)
+            if retry_terms:
+                new_terms = retry_terms
+            cleaned = normalize_llm_html(stripped_out)
+            missing = find_missing_tokens(chunk, cleaned)
+            if missing:
+                raise ValueError(
+                    f"LLM dropped required glossary placeholder(s) after retry: {', '.join(missing)}"
+                )
+
+        if not cleaned:
+            raise ValueError("LLM returned empty translation.")
+
+        return cleaned, new_terms
+
+    @staticmethod
+    def _build_translate_user_prompt(
+        *,
+        chunk: str,
+        target_language: str,
+        source_language: Optional[str] = None,
+        ref_map: Optional[Dict[str, str]] = None,
+        glossary_map: Optional[Dict[str, str]] = None,
+        previous_context: str = "",
+        context_meta: Optional[Dict[str, str]] = None,
+    ) -> str:
+        parts: List[str] = []
+        header = f"Translate the following web novel excerpt into {target_language}."
+        if source_language:
+            header = (
+                f"Translate the following web novel excerpt from "
+                f"{language_display_name(source_language)} into {target_language}."
+            )
+        parts.append(header)
+
+        if context_meta:
+            meta_lines = [
+                f"- {k}: {v}"
+                for k, v in context_meta.items()
+                if v and k in ("novel_title", "chapter_title")
+            ]
+            if meta_lines:
+                parts.append("Story context:\n" + "\n".join(meta_lines))
+
+        if glossary_map:
+            parts.append(
+                "Glossary (use these exact translations for matching terms):\n"
+                + json.dumps(glossary_map, ensure_ascii=False, indent=2)
+            )
+        if ref_map:
+            parts.append(
+                "Locked placeholder reference (keep `[[TERM_N]]` tokens verbatim):\n"
+                + json.dumps(ref_map, ensure_ascii=False, indent=2)
+            )
+        if previous_context:
+            parts.append(
+                "Previous translated paragraphs (READ-ONLY continuity context — do NOT repeat):\n"
+                + previous_context
+            )
+        parts.append("Source HTML to translate:\n" + chunk)
+        return "\n\n".join(parts)
+
+    def translate_texts_llm(
+        self,
+        *,
+        user: User,
+        texts: List[str],
+        target_language: LanguageCode,
+        novel_id: Optional[str] = None,
+        source_language: Optional[str] = None,
+        glossary: Optional[Dict[str, str]] = None,
+        context: str = "",
+        signal: Optional[Event] = None,
+    ) -> Tuple[List[str], str]:
+        """Translate a small list of plain strings (e.g. novel/chapter titles) via LLM."""
+        signal = signal or Event()
+        if not texts:
+            return [], ""
+
+        resolved = self.resolve_translation_config(user, novel_id=novel_id)
+        llm_cfg = resolved.get("llm_cfg")
+        if not llm_cfg:
+            raise ValueError("LLM translation is not configured.")
+
+        lang_name = language_display_name(target_language)
+        system_prompt = (
+            f"You are a concise web novel translator. Translate each string in the input JSON array "
+            f"into natural {lang_name}. Return ONLY a valid JSON array of translated strings with "
+            f"the exact same length and order. No commentary or markdown fences."
+        )
+        parts: List[str] = []
+        if context:
+            parts.append(f"Context: {context}")
+        if source_language:
+            parts.append(f"Source language: {language_display_name(source_language)}")
+        if glossary:
+            relevant = {k: v for k, v in glossary.items() if any(k in t for t in texts)}
+            if relevant:
+                parts.append("Glossary:\n" + json.dumps(relevant, ensure_ascii=False))
+        parts.append("Input JSON array:\n" + json.dumps(texts, ensure_ascii=False))
+
+        raw_out = self._call_llm(
+            llm_cfg,
+            system_prompt,
+            "\n\n".join(parts),
+            signal=signal,
+            expect_html=False,
+        )
+        cleaned = raw_out.strip()
+        fence = _RE_CODE_FENCE.match(cleaned)
+        if fence:
+            cleaned = fence.group(1).strip()
+
+        engine_label = f"llm:{llm_cfg['provider']}/{llm_cfg['model']}"
+        try:
+            parsed = json.loads(cleaned)
+            if isinstance(parsed, list) and len(parsed) == len(texts):
+                return [
+                    strip_plain_html(str(x)) or orig for x, orig in zip(parsed, texts)
+                ], engine_label
+        except Exception:
+            pass
+
+        # Fallback: single string or line-by-line
+        if len(texts) == 1 and cleaned:
+            stripped = strip_plain_html(cleaned.strip('"').strip())
+            return [stripped or texts[0]], engine_label
+        lines = [strip_plain_html(line) for line in cleaned.splitlines() if line.strip()]
+        if len(lines) == len(texts):
+            return [l or orig for l, orig in zip(lines, texts)], engine_label
+        return list(texts), engine_label
 
     def paraphrase_chapter(
         self,
@@ -732,6 +1614,13 @@ class ParaphraserService:
             raise ValueError("Chapter content is not downloaded yet.")
 
         cfg = self.resolve_provider_config(user, novel_id=chapter.novel_id)
+        if language:
+            cfg = {
+                **cfg,
+                "system_prompt": self._apply_target_language_to_prompt(
+                    cfg["system_prompt"], language
+                ),
+            }
 
         # Resolve latest glossary terms before locking so the LLM sees the user's chosen names
         resolved_html = ctx.novels.apply_glossary(
@@ -762,26 +1651,40 @@ class ParaphraserService:
         *,
         user: User,
         chapter: MergedChapter,
+        language: Optional[LanguageCode] = None,
         force: bool = False,
         signal: Optional[Event] = None,
     ) -> str:
-        """Paraphrase a merged chapter while preserving glossary spans."""
+        """Paraphrase a merged chapter (original or translated) while preserving glossary spans."""
         signal = signal or Event()
-        out_path = MergedChapter.paraphrased_path(chapter.novel_id, chapter.serial)
+        out_path = MergedChapter.paraphrased_path(chapter.novel_id, chapter.serial, language)
 
         if not force and ctx.files.exists(out_path):
             return ctx.files.load_text(out_path)
 
-        if not chapter.is_available:
-            raise ValueError("Merged chapter content is not available.")
-        source_html = ctx.files.load_text(chapter.content_file)
+        source_html: Optional[str] = None
+        if language:
+            translation = ctx.merged_chapters.get_translation(chapter, language)
+            if translation and translation.is_available:
+                source_html = ctx.files.load_text(translation.content_file)
+        elif chapter.is_available:
+            source_html = ctx.files.load_text(chapter.content_file)
+
         if not source_html or not source_html.strip():
-            raise ValueError("Merged chapter content is empty.")
+            raise ValueError("Merged chapter content is not available.")
 
         cfg = self.resolve_provider_config(user, novel_id=chapter.novel_id)
+        if language:
+            cfg = {
+                **cfg,
+                "system_prompt": self._apply_target_language_to_prompt(
+                    cfg["system_prompt"], language
+                ),
+            }
+
         resolved_html = ctx.novels.apply_glossary(
             chapter.novel_id,
-            None,
+            language,
             source_html,
             keep_tags=True,
         )
@@ -920,13 +1823,18 @@ class ParaphraserService:
         user_prompt: str,
         *,
         signal: Event,
+        expect_html: bool = True,
     ) -> str:
         if signal.is_set():
             raise AbortedException()
 
-        if cfg["provider"] == "ag-local-bridge":
-            system_prompt = f"{_AG_BRIDGE_SYSTEM_OVERRIDE}\n\n{system_prompt}"
-            user_prompt = f"{user_prompt}\n\n{_AG_BRIDGE_USER_SUFFIX}"
+        if cfg["provider"] in ("ag-local-bridge", "openclaw"):
+            if expect_html:
+                system_prompt = f"{_AG_BRIDGE_SYSTEM_OVERRIDE}\n\n{system_prompt}"
+                user_prompt = f"{user_prompt}\n\n{_AG_BRIDGE_USER_SUFFIX}"
+            else:
+                system_prompt = f"{_AG_BRIDGE_JSON_SYSTEM_OVERRIDE}\n\n{system_prompt}"
+                user_prompt = f"{user_prompt}\n\n{_AG_BRIDGE_JSON_USER_SUFFIX}"
 
         if cfg["protocol"] == "gemini":
             return self._call_gemini(cfg, system_prompt, user_prompt, signal=signal)
@@ -1093,6 +2001,12 @@ class ParaphraserService:
             break
 
         assert resp is not None
+        if resp.status_code == 404 and cfg["provider"] == "openclaw":
+            raise ValueError(
+                "OpenClaw Gateway returned 404 for /v1/chat/completions. "
+                "Enable `gateway.http.endpoints.chatCompletions.enabled = true` in "
+                "~/.openclaw/openclaw.json and ensure OpenClaw Gateway is running."
+            )
         if resp.status_code >= 400:
             detail = self._extract_error_message(resp)
             raise ValueError(f"Gemini API error ({resp.status_code}): {detail}")
@@ -1135,8 +2049,17 @@ class ParaphraserService:
             headers["HTTP-Referer"] = "http://localhost:5173"
             headers["X-Title"] = "LNCrawl AI Light Novel Editor"
 
+        payload_model = cfg["model"]
+        openclaw_agent_id: Optional[str] = None
+        if cfg["provider"] == "openclaw":
+            payload_model, openclaw_agent_id, model_override = _resolve_openclaw_routing(
+                cfg["model"]
+            )
+            if model_override:
+                headers["x-openclaw-model"] = model_override
+
         payload: Dict[str, Any] = {
-            "model": cfg["model"],
+            "model": payload_model,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
@@ -1151,9 +2074,15 @@ class ParaphraserService:
             if signal.is_set():
                 raise AbortedException()
 
+            req_headers = dict(headers)
+            if openclaw_agent_id:
+                req_headers["x-openclaw-session-key"] = (
+                    f"agent:{openclaw_agent_id}:dashboard:incognito-{uuid.uuid4().hex}"
+                )
+
             try:
                 with httpx.Client(timeout=httpx.Timeout(300.0, connect=30.0)) as client:
-                    resp = client.post(url, headers=headers, json=payload)
+                    resp = client.post(url, headers=req_headers, json=payload)
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 if attempt < _GEMINI_MAX_RETRIES:
                     delay = min(_GEMINI_MAX_RETRY_DELAY_SEC, 2.0 * (2**attempt))
@@ -1191,6 +2120,12 @@ class ParaphraserService:
             break
 
         assert resp is not None
+        if resp.status_code == 404 and cfg["provider"] == "openclaw":
+            raise ValueError(
+                "OpenClaw Gateway returned 404 for /v1/chat/completions. "
+                "Enable `gateway.http.endpoints.chatCompletions.enabled = true` in "
+                "~/.openclaw/openclaw.json and ensure OpenClaw Gateway is running."
+            )
         if resp.status_code >= 400:
             detail = self._extract_error_message(resp)
             raise ValueError(f"{cfg['provider']} API error ({resp.status_code}): {detail}")

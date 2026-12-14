@@ -7,7 +7,7 @@ from ..enums import *  # noqa: F401,F403
 from .activity import UserActivity
 from .announcement import Announcement
 from .artifact import Artifact
-from .chapter import Chapter, ChapterTranslation, MergedChapter
+from .chapter import Chapter, ChapterTranslation, MergedChapter, MergedChapterTranslation
 from .chapter_image import ChapterImage
 from .job import Job
 from .library import Library, LibraryFavorite, LibraryNovel
@@ -35,6 +35,7 @@ models: List[Type[SQLModel]] = [
     Chapter,
     ChapterTranslation,
     MergedChapter,
+    MergedChapterTranslation,
     ChapterImage,
     ReadHistory,
     ReadingProgress,

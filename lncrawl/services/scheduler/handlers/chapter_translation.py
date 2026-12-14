@@ -1,5 +1,5 @@
 from ....context import ctx
-from ....enums import JobType
+from ....enums import JobType, LanguageCode
 from ._base import BaseHandler, HandlerException
 
 
@@ -13,9 +13,30 @@ class ChapterTranslationHandler(BaseHandler):
         if not chapter_id:
             raise HandlerException("No chapter id")
 
-        language = self.job.extra.get("language")
-        if not language:
+        raw_lang = self.job.extra.get("language")
+        if not raw_lang:
             raise HandlerException("No target language")
+        language = LanguageCode(raw_lang)
+        force = bool(self.job.extra.get("force", False))
+        is_merged = bool(self.job.extra.get("is_merged", False))
+
+        if is_merged:
+            merged = ctx.merged_chapters.get(chapter_id)
+            if not merged.is_available:
+                raise HandlerException("No merged chapter content")
+            if not self.job.is_running:
+                self._set_running()
+            try:
+                ctx.translator.translate_merged_chapter(
+                    chapter=merged,
+                    target=language,
+                    user=self.user,
+                    force=force,
+                    signal=self.signal,
+                )
+            except ValueError as err:
+                raise HandlerException(str(err)) from err
+            return
 
         chapter = ctx.chapters.get(chapter_id)
         if not chapter.is_available:
@@ -24,8 +45,13 @@ class ChapterTranslationHandler(BaseHandler):
         if not self.job.is_running:
             self._set_running()
 
-        ctx.translator.translate_chapter(
-            chapter=chapter,
-            target=language,
-            signal=self.signal,
-        )
+        try:
+            ctx.translator.translate_chapter(
+                chapter=chapter,
+                target=language,
+                user=self.user,
+                force=force,
+                signal=self.signal,
+            )
+        except ValueError as err:
+            raise HandlerException(str(err)) from err

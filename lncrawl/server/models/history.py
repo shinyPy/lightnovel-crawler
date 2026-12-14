@@ -27,6 +27,7 @@ class ReadingProgressUpdate(BaseModel):
     chapter_serial: Optional[int] = Field(default=None, description="Chapter serial number")
     chapter_title: Optional[str] = Field(default=None, description="Chapter title")
     version: str = Field(default="paraphrased", description="Active version: paraphrased or original")
+    language: Optional[str] = Field(default=None, description="Active reading language code (None for original)")
     block_index: int = Field(default=0, ge=0, description="Anchor paragraph/block index inside reader prose")
     block_offset_ratio: float = Field(
         default=0.0, ge=0.0, le=1.0, description="Offset ratio within the anchor block"
@@ -46,6 +47,7 @@ class ReadingProgressItem(BaseModel):
     chapter_serial: Optional[int] = None
     chapter_title: Optional[str] = None
     version: str = "paraphrased"
+    language: Optional[str] = None
     block_index: int = 0
     block_offset_ratio: float = 0.0
     scroll_percent: float = 0.0

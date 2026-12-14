@@ -90,7 +90,7 @@ class Novel543(LegacyCrawler):
         # Novel Synopsis
         synopsis_tag = soup.select_one("#detail .mod .intro")
         if synopsis_tag:
-            self.novel_synopsis = self.cleaner.extract_contents(synopsis_tag)
+            self.novel_synopsis = synopsis_tag.get_text("\n", strip=True)
         else:
             logger.warning("Novel synopsis not found on %s", self.novel_url)
 

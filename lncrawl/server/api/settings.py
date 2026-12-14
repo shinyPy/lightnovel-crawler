@@ -30,6 +30,38 @@ class ParaphraseSettingsUpdateRequest(BaseModel):
     max_chunk_chars: Optional[int] = Field(default=None, ge=1500, le=48000)
 
 
+class TranslationSettingsUpdateRequest(BaseModel):
+    engine: Optional[str] = Field(
+        default=None,
+        description="Translation engine: 'auto', 'llm', or 'embedded'",
+    )
+    mode: Optional[str] = Field(
+        default=None,
+        description="LLM translation mode: 'localize' (1-pass) or 'literal' (2-stage)",
+    )
+    default_target_language: Optional[str] = Field(
+        default=None,
+        description="Default target language code (e.g. 'en', 'id')",
+    )
+    inherit_paraphrase_model: Optional[bool] = Field(
+        default=None,
+        description="Use the same provider and model as AI Editor (Paraphrase)",
+    )
+    auto_extract_glossary: Optional[bool] = Field(
+        default=None,
+        description="Automatically extract new proper nouns into the novel glossary during LLM translation",
+    )
+    provider: Optional[str] = Field(default=None, description="Dedicated translation LLM provider id")
+    model: Optional[str] = Field(default=None, description="Dedicated translation model name")
+    base_url: Optional[str] = Field(default=None, description="Dedicated translation base URL")
+    system_prompt: Optional[str] = Field(
+        default=None,
+        description="Custom translation system prompt (empty string resets to mode default)",
+    )
+    temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
+    max_chunk_chars: Optional[int] = Field(default=None, ge=1500, le=48000)
+
+
 class SourceCookieUpdateRequest(BaseModel):
     domain: str = Field(default="wtr-lab.com", description="Source hostname, e.g. wtr-lab.com")
     cookie: str = Field(
@@ -218,3 +250,103 @@ def put_paraphrase_settings(
     )
     updated_user = ctx.users.get(user.id)
     return ctx.paraphraser.get_user_settings_public(updated_user)
+
+
+@router.get(
+    "/translation",
+    summary="Get Translation settings (hybrid LLM + embedded engine)",
+)
+def get_translation_settings(
+    user: User = Security(ensure_user),
+) -> Dict[str, Any]:
+    fresh_user = ctx.users.get(user.id)
+    return ctx.paraphraser.get_translation_settings_public(fresh_user)
+
+
+@router.put(
+    "/translation",
+    summary="Update Translation settings (hybrid LLM + embedded engine)",
+)
+def put_translation_settings(
+    user: User = Security(ensure_user),
+    body: TranslationSettingsUpdateRequest = Body(),
+) -> Dict[str, Any]:
+    fresh_user = ctx.users.get(user.id)
+    current = ctx.paraphraser.get_translation_settings_raw(fresh_user)
+
+    engine = body.engine or current["engine"]
+    if engine not in ("auto", "llm", "embedded"):
+        raise HTTPException(status_code=400, detail=f"Unknown translation engine: {engine}")
+
+    mode = body.mode or current["mode"]
+    if mode not in ("localize", "literal"):
+        raise HTTPException(status_code=400, detail=f"Unknown translation mode: {mode}")
+
+    provider = body.provider or current["provider"]
+    if provider not in PROVIDER_PRESETS:
+        raise HTTPException(status_code=400, detail=f"Unknown LLM provider: {provider}")
+    preset = PROVIDER_PRESETS[provider]
+
+    models = dict(current["models"])
+    base_urls = dict(current["base_urls"])
+
+    if body.model is not None:
+        cleaned_model = body.model.strip()
+        if cleaned_model:
+            models[provider] = cleaned_model
+        else:
+            models.pop(provider, None)
+
+    if body.base_url is not None:
+        cleaned_url = body.base_url.strip().rstrip("/")
+        if cleaned_url:
+            base_urls[provider] = cleaned_url
+        else:
+            base_urls.pop(provider, None)
+
+    system_prompt = (
+        body.system_prompt.strip()
+        if body.system_prompt is not None
+        else current["system_prompt"]
+    )
+
+    updated_settings = {
+        "engine": engine,
+        "mode": mode,
+        "default_target_language": (
+            body.default_target_language
+            if body.default_target_language is not None
+            else current["default_target_language"]
+        ),
+        "inherit_paraphrase_model": (
+            bool(body.inherit_paraphrase_model)
+            if body.inherit_paraphrase_model is not None
+            else current["inherit_paraphrase_model"]
+        ),
+        "auto_extract_glossary": (
+            bool(body.auto_extract_glossary)
+            if body.auto_extract_glossary is not None
+            else current["auto_extract_glossary"]
+        ),
+        "provider": provider,
+        "model": models.get(provider, preset.default_model),
+        "base_url": base_urls.get(provider, preset.default_base_url),
+        "models": models,
+        "base_urls": base_urls,
+        "system_prompt": system_prompt,
+        "temperature": (
+            float(body.temperature) if body.temperature is not None else current["temperature"]
+        ),
+        "max_chunk_chars": (
+            int(body.max_chunk_chars)
+            if body.max_chunk_chars is not None
+            else current["max_chunk_chars"]
+        ),
+    }
+
+    ctx.users.update(
+        user.id,
+        UpdateRequest(extra={"translation_settings": updated_settings}),
+    )
+    updated_user = ctx.users.get(user.id)
+    return ctx.paraphraser.get_translation_settings_public(updated_user)

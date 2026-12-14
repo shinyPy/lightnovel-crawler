@@ -223,6 +223,7 @@ class ReadHistoryService:
             chapter_serial=row.chapter_serial,
             chapter_title=row.chapter_title,
             version=row.version,
+            language=row.language,
             block_index=row.block_index,
             block_offset_ratio=row.block_offset_ratio,
             scroll_percent=row.scroll_percent,
@@ -265,6 +266,7 @@ class ReadHistoryService:
                         chapter_serial=row.chapter_serial,
                         chapter_title=row.chapter_title,
                         version=row.version,
+                        language=row.language,
                         block_index=row.block_index,
                         block_offset_ratio=row.block_offset_ratio,
                         scroll_percent=row.scroll_percent,
@@ -290,6 +292,7 @@ class ReadHistoryService:
         now = current_timestamp()
         incoming_ts = payload.updated_at if payload.updated_at and payload.updated_at > 0 else now
         version = payload.version if payload.version in ("paraphrased", "original") else "paraphrased"
+        language = (payload.language or "").strip() or None
         block_index = max(0, int(payload.block_index))
         block_offset_ratio = min(1.0, max(0.0, float(payload.block_offset_ratio)))
         scroll_percent = min(1.0, max(0.0, float(payload.scroll_percent)))
@@ -323,6 +326,7 @@ class ReadHistoryService:
                 existing.chapter_serial = chapter_serial
                 existing.chapter_title = chapter_title
                 existing.version = version
+                existing.language = language
                 existing.block_index = block_index
                 existing.block_offset_ratio = block_offset_ratio
                 existing.scroll_percent = scroll_percent
@@ -340,6 +344,7 @@ class ReadHistoryService:
                 chapter_serial=chapter_serial,
                 chapter_title=chapter_title,
                 version=version,
+                language=language,
                 block_index=block_index,
                 block_offset_ratio=block_offset_ratio,
                 scroll_percent=scroll_percent,

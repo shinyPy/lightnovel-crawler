@@ -156,16 +156,18 @@ class JobService:
     def get_chapter_translation_job(
         self, user_id: str, chapter_id: str, language: LanguageCode
     ) -> Optional[Job]:
+        lang = language.value if isinstance(language, LanguageCode) else str(language)
         with ctx.db.session() as sess:
             return sess.exec(
                 sq.select(Job)
                 .where(
                     Job.user_id == user_id,
                     Job.type == JobType.CHAPTER_TRANSLATION,
-                    sq.col(Job.parent_job_id).is_(None),
+                    sq.col(Job.is_done).is_(False),
                     Job.extra["chapter_id"].as_string() == chapter_id,
-                    Job.extra["language"].as_string() == language,
+                    Job.extra["language"].as_string() == lang,
                 )
+                .order_by(sq.desc(Job.created_at))
                 .limit(1)
             ).first()
 
@@ -183,7 +185,8 @@ class JobService:
                 Job.extra["chapter_id"].as_string() == chapter_id,
             )
             if language:
-                stmt = stmt.where(Job.extra["language"].as_string() == language)
+                lang = language.value if isinstance(language, LanguageCode) else str(language)
+                stmt = stmt.where(Job.extra["language"].as_string() == lang)
             else:
                 stmt = stmt.where(Job.extra["language"].as_string().is_(None))
             return sess.exec(stmt.order_by(sq.desc(Job.created_at)).limit(1)).first()
@@ -354,6 +357,7 @@ class JobService:
         chapter_id: str,
         language: LanguageCode,
         *,
+        force: bool = False,
         parent_id: Optional[str] = None,
         depends_on: Optional[str] = None,
         **data: Any,
@@ -364,6 +368,7 @@ class JobService:
                 "chapter_id": chapter_id,
                 "chapter_serial": chapter.serial,
                 "language": language,
+                "force": force,
             }
         )
         if not data.get("novel_title"):
@@ -441,10 +446,11 @@ class JobService:
             type=JobType.CHAPTER_PARAPHRASE,
         )
 
-    def paraphrase_merged_chapter(
+    def translate_merged_chapter(
         self,
         user: User,
         merged_id: str,
+        language: LanguageCode,
         *,
         force: bool = False,
         parent_id: Optional[str] = None,
@@ -456,7 +462,44 @@ class JobService:
             {
                 "chapter_id": merged_id,
                 "chapter_serial": chapter.serial,
-                "language": None,
+                "language": language,
+                "force": force,
+                "is_merged": True,
+            }
+        )
+        if not data.get("novel_title"):
+            novel = ctx.novels.get(chapter.novel_id)
+            data.update(
+                {
+                    "novel_id": novel.id,
+                    "novel_title": novel.title,
+                }
+            )
+        return self._create(
+            user=user,
+            data=data,
+            parent_id=parent_id,
+            depends_on=depends_on,
+            type=JobType.CHAPTER_TRANSLATION,
+        )
+
+    def paraphrase_merged_chapter(
+        self,
+        user: User,
+        merged_id: str,
+        *,
+        language: Optional[LanguageCode] = None,
+        force: bool = False,
+        parent_id: Optional[str] = None,
+        depends_on: Optional[str] = None,
+        **data: Any,
+    ) -> Job:
+        chapter = ctx.merged_chapters.get(merged_id)
+        data.update(
+            {
+                "chapter_id": merged_id,
+                "chapter_serial": chapter.serial,
+                "language": language,
                 "force": force,
                 "is_merged": True,
             }

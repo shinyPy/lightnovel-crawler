@@ -395,29 +395,48 @@ class NovelService:
                 raise ServerErrors.no_such_novel
         if language:
             translation = self.get_novel_translation(novel, language)
-            if not translation:
-                raise ServerErrors.no_such_novel.with_extra(language)
-            novel.title = translation.title
-            novel.authors = translation.authors
-            novel.synopsis = translation.synopsis
+            if translation:
+                novel.title = translation.title or novel.title
+                novel.authors = translation.authors or novel.authors
+                novel.synopsis = translation.synopsis or novel.synopsis
         return novel
 
     def list_translation_languages(self, novel_id: str) -> List[LanguageCode]:
+        from ..dao import ChapterTranslation, MergedChapterTranslation
+
         with ctx.db.session() as sess:
-            translations = sess.exec(
+            novel_langs = sess.exec(
                 sq.select(NovelTranslation.language).where(
                     NovelTranslation.novel_id == novel_id,
                 )
             ).all()
-            return [LanguageCode(lang) for lang in translations]
+            chapter_langs = sess.exec(
+                sq.select(sq.distinct(ChapterTranslation.language)).where(
+                    ChapterTranslation.novel_id == novel_id,
+                )
+            ).all()
+            merged_langs = sess.exec(
+                sq.select(sq.distinct(MergedChapterTranslation.language)).where(
+                    MergedChapterTranslation.novel_id == novel_id,
+                )
+            ).all()
+            seen = sorted({str(lang) for lang in (*novel_langs, *chapter_langs, *merged_langs) if lang})
+            out: List[LanguageCode] = []
+            for lang in seen:
+                try:
+                    out.append(LanguageCode(lang))
+                except ValueError:
+                    continue
+            return out
 
     def get_novel_translation(self, novel: Novel, language: LanguageCode):
+        lang = language.value if isinstance(language, LanguageCode) else str(language)
         with ctx.db.session() as sess:
             return sess.exec(
                 sq.select(NovelTranslation)
                 .where(
                     NovelTranslation.novel_id == novel.id,
-                    NovelTranslation.language == language,
+                    NovelTranslation.language == lang,
                 )
                 .limit(1)
             ).first()

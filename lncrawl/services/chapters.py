@@ -230,28 +230,35 @@ class ChapterService:
     @staticmethod
     def _put_translations(items: List[Chapter], language: Optional[LanguageCode]) -> None:
         if language and items:
+            lang = language.value if isinstance(language, LanguageCode) else str(language)
             novel_id = items[0].novel_id
             serials = [item.serial for item in items]
             with ctx.db.session() as sess:
                 translations = sess.exec(
                     sq.select(ChapterTranslation).where(
                         ChapterTranslation.novel_id == novel_id,
-                        ChapterTranslation.language == language,
+                        ChapterTranslation.language == lang,
                         sq.col(ChapterTranslation.chapter_serial).in_(serials),
                     )
                 ).all()
-                serial_title_map = {t.chapter_serial: t.chapter_title for t in translations}
+                from .paraphraser import strip_plain_html
+
+                serial_title_map = {
+                    t.chapter_serial: strip_plain_html(t.chapter_title or "")
+                    for t in translations
+                }
             for item in items:
                 item.title = serial_title_map.get(item.serial) or item.title
 
     def get_chapter_translation(self, chapter: Chapter, language: LanguageCode):
+        lang = language.value if isinstance(language, LanguageCode) else str(language)
         with ctx.db.session() as sess:
             return sess.exec(
                 sq.select(ChapterTranslation)
                 .where(
                     ChapterTranslation.novel_id == chapter.novel_id,
                     ChapterTranslation.chapter_serial == chapter.serial,
-                    ChapterTranslation.language == language,
+                    ChapterTranslation.language == lang,
                 )
                 .limit(1)
             ).first()
@@ -293,26 +300,47 @@ class ChapterService:
                 job = ctx.jobs.fetch_chapter(user, chapter_id)
 
         translation_engine: Optional[str] = None
+        is_localized = False
         if language:
             content = None
             chapter_translation = self.get_chapter_translation(chapter, language)
             if chapter_translation and chapter_translation.is_available:
-                chapter.title = chapter_translation.chapter_title or chapter.title
+                from .paraphraser import strip_plain_html
+
+                chapter.title = strip_plain_html(chapter_translation.chapter_title or "") or chapter.title
                 content = ctx.files.load_text(chapter_translation.content_file)
-                translation_engine = chapter_translation.extra.get("engine")
-            elif not ctx.config.translator.enabled:
-                raise ServerErrors.translation_disabled
-            elif not ctx.tier.translation_enabled(user):
-                raise ServerErrors.tier_not_allowed
-            elif auto_fetch:
-                fetch_job_id = job.id if job else None
-                translate_job = ctx.jobs.get_chapter_translation_job(user.id, chapter_id, language)
-                if not translate_job:
-                    translate_job = ctx.jobs.translate_chapter(
-                        user, chapter_id, language, depends_on=fetch_job_id
+                translation_engine = (chapter_translation.extra or {}).get("engine")
+                is_localized = bool((chapter_translation.extra or {}).get("localized", False))
+            else:
+                fresh_user = ctx.users.get(user.id)
+                try:
+                    resolved = ctx.paraphraser.resolve_translation_config(
+                        fresh_user, novel_id=chapter.novel_id
                     )
-                if not job or job.is_done:
-                    job = translate_job
+                except ValueError:
+                    resolved = None
+                if resolved is None:
+                    if not ctx.config.translator.enabled:
+                        raise ServerErrors.translation_disabled
+                    if not ctx.tier.translation_enabled(user):
+                        raise ServerErrors.tier_not_allowed
+                elif resolved["engine"] == "embedded":
+                    if not ctx.config.translator.enabled:
+                        raise ServerErrors.translation_disabled
+                    if not ctx.tier.translation_enabled(user):
+                        raise ServerErrors.tier_not_allowed
+
+                if auto_fetch:
+                    fetch_job_id = job.id if job else None
+                    translate_job = ctx.jobs.get_chapter_translation_job(
+                        user.id, chapter_id, language
+                    )
+                    if not translate_job:
+                        translate_job = ctx.jobs.translate_chapter(
+                            fresh_user, chapter_id, language, depends_on=fetch_job_id
+                        )
+                    if not job or job.is_done:
+                        job = translate_job
 
         paraphrased_path = Chapter.paraphrased_path(chapter.novel_id, chapter.serial, language)
         has_paraphrased = ctx.files.exists(paraphrased_path)
@@ -356,6 +384,7 @@ class ChapterService:
             language=language,
             word_count=word_count,
             translation_engine=translation_engine,
+            is_localized=is_localized,
             has_paraphrased=has_paraphrased,
             is_paraphrased=is_paraphrased,
             paraphrase_job=paraphrase_job,

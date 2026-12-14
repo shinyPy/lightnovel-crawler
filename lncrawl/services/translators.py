@@ -20,9 +20,12 @@ from ..context import ctx
 from ..dao import (
     Chapter,
     ChapterTranslation,
+    MergedChapter,
+    MergedChapterTranslation,
     Novel,
     NovelGlossary,
     NovelTranslation,
+    User,
     Volume,
     VolumeTranslation,
 )
@@ -194,7 +197,14 @@ class TranslationService:
             ).first()
             return dict(row.terms) if row else {}
 
-    def _merge_glossary(self, novel_id: str, target: Any, new_terms: Dict[str, str]) -> None:
+    def _merge_glossary(
+        self,
+        novel_id: str,
+        target: Any,
+        new_terms: Dict[str, str],
+        *,
+        overwrite: bool = False,
+    ) -> None:
         if not new_terms:
             return
         language = _code(target)
@@ -207,7 +217,14 @@ class TranslationService:
             ).first()
             if row:
                 merged = dict(row.terms)
-                merged.update(new_terms)
+                if overwrite:
+                    merged.update(new_terms)
+                else:
+                    for k, v in new_terms.items():
+                        if k not in merged:
+                            merged[k] = v
+                if merged == row.terms:
+                    return
                 row.terms = merged
                 sess.add(row)
             else:
@@ -219,6 +236,39 @@ class TranslationService:
                     )
                 )
             sess.commit()
+
+    def _previous_merged_chapter_tail(
+        self, chapter: MergedChapter, target: Any
+    ) -> Optional[str]:
+        if chapter.serial <= 1:
+            return None
+        with ctx.db.session() as sess:
+            prev = sess.exec(
+                sq.select(MergedChapterTranslation).where(
+                    sq.col(MergedChapterTranslation.novel_id) == chapter.novel_id,
+                    sq.col(MergedChapterTranslation.merged_serial) == chapter.serial - 1,
+                    sq.col(MergedChapterTranslation.language) == _code(target),
+                )
+            ).first()
+        if not prev or not prev.is_available:
+            return None
+        from bs4 import BeautifulSoup
+
+        text = ctx.files.load_text(prev.content_file)
+        plain = BeautifulSoup(text, "html.parser").get_text(" ", strip=True)
+        return plain[-_PREV_TAIL_CHARS:] if plain else None
+
+    def _resolve_engine(
+        self, user: Optional[User], novel_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        if user is not None:
+            return ctx.paraphraser.resolve_translation_config(user, novel_id=novel_id)
+        return {
+            "engine": "embedded",
+            "mode": "literal",
+            "auto_extract_glossary": True,
+            "llm_cfg": None,
+        }
 
     def _previous_chapter_tail(self, chapter: Chapter, target: Any) -> Optional[str]:
         if chapter.serial <= 1:
@@ -247,76 +297,155 @@ class TranslationService:
         self,
         novel: Novel,
         target: LanguageCode,
+        *,
+        user: Optional[User] = None,
+        force: bool = False,
         signal: Optional[Event] = None,
     ) -> None:
-        if ctx.novels.get_novel_translation(novel, target):
+        existing = ctx.novels.get_novel_translation(novel, target)
+        if existing and not force:
             return
 
         source = _source_code(novel)
         glossary = self._load_glossary(novel.id, target)
+        resolved = self._resolve_engine(user, novel_id=novel.id)
 
-        result = self._translate_texts(
-            [novel.title, novel.authors or ""],
-            target,
-            source=source,
-            glossary=glossary,
-            context="Web novel title and author names",
-            signal=signal,
-        )
-        translations = result.translations
-        terms = result.new_terms
-        engine = result.engine
-        title = translations[0] if translations else novel.title
-        authors = translations[1] if len(translations) > 1 else (novel.authors or "")
-
-        synopsis = ""
-        if novel.synopsis:
-            syn = self._translate_html(
-                novel.synopsis,
-                target,
-                source=source,
-                glossary={**glossary, **terms},
-                context={"novel_title": title},
+        if resolved["engine"] == "llm" and user is not None:
+            texts_to_translate = [novel.title]
+            if novel.authors:
+                texts_to_translate.append(novel.authors)
+            translated_texts, engine = ctx.paraphraser.translate_texts_llm(
+                user=user,
+                texts=texts_to_translate,
+                target_language=target,
+                novel_id=novel.id,
+                source_language=source,
+                glossary=glossary,
+                context="Web novel title and author names",
                 signal=signal,
             )
-            synopsis = syn.html
-            terms = {**terms, **syn.new_terms}
+            title = translated_texts[0] if translated_texts else novel.title
+            authors = (
+                translated_texts[1]
+                if len(translated_texts) > 1
+                else (novel.authors or "")
+            )
+            terms: Dict[str, str] = {}
+            synopsis = ""
+            if novel.synopsis:
+                syn_html, syn_engine, syn_terms = ctx.paraphraser.translate_html_llm(
+                    user=user,
+                    html_content=novel.synopsis,
+                    target_language=target,
+                    novel_id=novel.id,
+                    source_language=source,
+                    glossary=glossary,
+                    context_meta={"novel_title": title},
+                    signal=signal,
+                )
+                synopsis = syn_html
+                engine = syn_engine or engine
+                terms = syn_terms
+            extra_meta: Dict[str, Any] = {
+                "engine": engine,
+                "mode": resolved["mode"],
+                "localized": resolved["mode"] == "localize",
+            }
+        else:
+            result = self._translate_texts(
+                [novel.title, novel.authors or ""],
+                target,
+                source=source,
+                glossary=glossary,
+                context="Web novel title and author names",
+                signal=signal,
+            )
+            translations = result.translations
+            terms = result.new_terms
+            engine = result.engine
+            title = translations[0] if translations else novel.title
+            authors = translations[1] if len(translations) > 1 else (novel.authors or "")
+
+            synopsis = ""
+            if novel.synopsis:
+                syn = self._translate_html(
+                    novel.synopsis,
+                    target,
+                    source=source,
+                    glossary={**glossary, **terms},
+                    context={"novel_title": title},
+                    signal=signal,
+                )
+                synopsis = syn.html
+                terms = {**terms, **syn.new_terms}
+            extra_meta = {"mode": "literal", "localized": False}
+            if engine:
+                extra_meta["engine"] = engine
 
         with ctx.db.session() as sess:
-            sess.add(
-                NovelTranslation(
-                    novel_id=novel.id,
-                    language=_code(target),
-                    title=title,
-                    authors=authors or None,
-                    synopsis=synopsis or None,
-                    extra={"engine": engine} if engine else {},
+            if existing:
+                sess.exec(
+                    sq.update(NovelTranslation)
+                    .where(sq.col(NovelTranslation.id) == existing.id)
+                    .values(
+                        title=title,
+                        authors=authors or None,
+                        synopsis=synopsis or None,
+                        extra={**dict(existing.extra or {}), **extra_meta},
+                    )
                 )
-            )
+            else:
+                sess.add(
+                    NovelTranslation(
+                        novel_id=novel.id,
+                        language=_code(target),
+                        title=title,
+                        authors=authors or None,
+                        synopsis=synopsis or None,
+                        extra=extra_meta,
+                    )
+                )
             sess.commit()
 
-        self._merge_glossary(novel.id, target, terms)
+        self._merge_glossary(novel.id, target, terms, overwrite=False)
 
     def translate_volume(
         self,
         volume: Volume,
         target: LanguageCode,
+        *,
+        user: Optional[User] = None,
         signal: Optional[Event] = None,
     ) -> None:
         if ctx.volumes.get_volume_translation(volume, target):
             return
 
         glossary = self._load_glossary(volume.novel_id, target)
-        result = self._translate_texts(
-            [volume.title],
-            target,
-            glossary=glossary,
-            context="Web novel volume title",
-            signal=signal,
-        )
-        terms = result.new_terms
-        engine = result.engine
-        title = result.translations[0] if result.translations else volume.title
+        resolved = self._resolve_engine(user, novel_id=volume.novel_id)
+
+        if resolved["engine"] == "llm" and user is not None:
+            translated_texts, engine = ctx.paraphraser.translate_texts_llm(
+                user=user,
+                texts=[volume.title],
+                target_language=target,
+                novel_id=volume.novel_id,
+                glossary=glossary,
+                context="Web novel volume title",
+                signal=signal,
+            )
+            title = translated_texts[0] if translated_texts else volume.title
+            terms: Dict[str, str] = {}
+        else:
+            result = self._translate_texts(
+                [volume.title],
+                target,
+                glossary=glossary,
+                context="Web novel volume title",
+                signal=signal,
+            )
+            terms = result.new_terms
+            engine = result.engine
+            title = result.translations[0] if result.translations else volume.title
 
         with ctx.db.session() as sess:
             sess.add(
@@ -330,58 +459,106 @@ class TranslationService:
             )
             sess.commit()
 
-        self._merge_glossary(volume.novel_id, target, terms)
+        self._merge_glossary(volume.novel_id, target, terms, overwrite=False)
 
     def translate_chapter(
         self,
         chapter: Chapter,
         target: LanguageCode,
+        *,
+        user: Optional[User] = None,
+        force: bool = False,
         signal: Optional[Event] = None,
     ) -> None:
         translation = ctx.chapters.get_chapter_translation(chapter, target)
 
         content = ctx.files.load_text(chapter.content_file)
         content_hash = sha256(content.encode()).hexdigest()
-        if translation and translation.content_hash == content_hash and translation.is_available:
+        if (
+            not force
+            and translation
+            and translation.content_hash == content_hash
+            and translation.is_available
+        ):
             return
 
         novel = ctx.novels.get(chapter.novel_id)
         source = _source_code(novel)
         glossary = self._load_glossary(chapter.novel_id, target)
-
-        context: Dict[str, str] = {"chapter_title": chapter.title}
-        if novel.title:
-            context["novel_title"] = novel.title
-        if novel.synopsis:
-            context["synopsis"] = novel.synopsis
         tail = self._previous_chapter_tail(chapter, target)
-        if tail:
-            context["previous_chapter_tail"] = tail
+        resolved = self._resolve_engine(user, novel_id=chapter.novel_id)
 
-        body = self._translate_html(
-            content,
-            target,
-            source=source,
-            glossary=glossary,
-            context=context,
-            signal=signal,
-        )
-        translated = body.html
-        terms = body.new_terms
-        engine = body.engine
-        if body.warnings:
-            logger.info(f"translate/html warnings (chapter {chapter.serial}): {body.warnings}")
+        if resolved["engine"] == "llm" and user is not None:
+            mode = resolved["mode"]
+            translated, engine, terms = ctx.paraphraser.translate_html_llm(
+                user=user,
+                html_content=content,
+                target_language=target,
+                novel_id=chapter.novel_id,
+                source_language=source,
+                glossary=glossary,
+                previous_context=tail or "",
+                context_meta={
+                    "novel_title": novel.title or "",
+                    "chapter_title": chapter.title or "",
+                },
+                signal=signal,
+            )
+            title_list, _ = ctx.paraphraser.translate_texts_llm(
+                user=user,
+                texts=[chapter.title],
+                target_language=target,
+                novel_id=chapter.novel_id,
+                source_language=source,
+                glossary={**glossary, **terms},
+                context="Web novel chapter title",
+                signal=signal,
+            )
+            title = title_list[0] if title_list else chapter.title
+            title_terms: Dict[str, str] = {}
+            extra_meta: Dict[str, Any] = {
+                "engine": engine,
+                "mode": mode,
+                "localized": mode == "localize",
+            }
+        else:
+            context: Dict[str, str] = {"chapter_title": chapter.title}
+            if novel.title:
+                context["novel_title"] = novel.title
+            if novel.synopsis:
+                context["synopsis"] = novel.synopsis
+            if tail:
+                context["previous_chapter_tail"] = tail
 
-        title_result = self._translate_texts(
-            [chapter.title],
-            target,
-            source=source,
-            glossary={**glossary, **terms},
-            context="Web novel chapter title",
-            signal=signal,
-        )
-        title_terms = title_result.new_terms
-        title = title_result.translations[0] if title_result.translations else chapter.title
+            body = self._translate_html(
+                content,
+                target,
+                source=source,
+                glossary=glossary,
+                context=context,
+                signal=signal,
+            )
+            translated = body.html
+            terms = body.new_terms
+            engine = body.engine
+            if body.warnings:
+                logger.info(
+                    f"translate/html warnings (chapter {chapter.serial}): {body.warnings}"
+                )
+
+            title_result = self._translate_texts(
+                [chapter.title],
+                target,
+                source=source,
+                glossary={**glossary, **terms},
+                context="Web novel chapter title",
+                signal=signal,
+            )
+            title_terms = title_result.new_terms
+            title = title_result.translations[0] if title_result.translations else chapter.title
+            extra_meta = {"mode": "literal", "localized": False}
+            if engine:
+                extra_meta["engine"] = engine
 
         with ctx.db.session() as sess:
             if not translation:
@@ -391,13 +568,11 @@ class TranslationService:
                     language=_code(target),
                     chapter_title=title,
                     content_hash=content_hash,
-                    extra={"engine": engine} if engine else {},
+                    extra=extra_meta,
                 )
                 sess.add(translation)
             else:
-                extra = dict(**translation.extra)
-                if engine:
-                    extra["engine"] = engine
+                extra = {**dict(translation.extra or {}), **extra_meta}
                 sess.exec(
                     sq.update(ChapterTranslation)
                     .where(sq.col(ChapterTranslation.id) == translation.id)
@@ -410,4 +585,126 @@ class TranslationService:
             sess.commit()
 
         ctx.files.save_text(translation.content_file, translated)
-        self._merge_glossary(chapter.novel_id, target, {**terms, **title_terms})
+        self._merge_glossary(chapter.novel_id, target, {**terms, **title_terms}, overwrite=False)
+
+    def translate_merged_chapter(
+        self,
+        chapter: MergedChapter,
+        target: LanguageCode,
+        *,
+        user: Optional[User] = None,
+        force: bool = False,
+        signal: Optional[Event] = None,
+    ) -> None:
+        translation = ctx.merged_chapters.get_translation(chapter, target)
+
+        content = ctx.files.load_text(chapter.content_file)
+        content_hash = sha256(content.encode()).hexdigest()
+        if (
+            not force
+            and translation
+            and translation.content_hash == content_hash
+            and translation.is_available
+        ):
+            return
+
+        novel = ctx.novels.get(chapter.novel_id)
+        source = _source_code(novel)
+        glossary = self._load_glossary(chapter.novel_id, target)
+        tail = self._previous_merged_chapter_tail(chapter, target)
+        resolved = self._resolve_engine(user, novel_id=chapter.novel_id)
+
+        if resolved["engine"] == "llm" and user is not None:
+            mode = resolved["mode"]
+            translated, engine, terms = ctx.paraphraser.translate_html_llm(
+                user=user,
+                html_content=content,
+                target_language=target,
+                novel_id=chapter.novel_id,
+                source_language=source,
+                glossary=glossary,
+                previous_context=tail or "",
+                context_meta={
+                    "novel_title": novel.title or "",
+                    "chapter_title": chapter.title or "",
+                },
+                signal=signal,
+            )
+            title_list, _ = ctx.paraphraser.translate_texts_llm(
+                user=user,
+                texts=[chapter.title],
+                target_language=target,
+                novel_id=chapter.novel_id,
+                source_language=source,
+                glossary={**glossary, **terms},
+                context="Web novel chapter title",
+                signal=signal,
+            )
+            title = title_list[0] if title_list else chapter.title
+            title_terms: Dict[str, str] = {}
+            extra_meta: Dict[str, Any] = {
+                "engine": engine,
+                "mode": mode,
+                "localized": mode == "localize",
+            }
+        else:
+            context: Dict[str, str] = {"chapter_title": chapter.title}
+            if novel.title:
+                context["novel_title"] = novel.title
+            if novel.synopsis:
+                context["synopsis"] = novel.synopsis
+            if tail:
+                context["previous_chapter_tail"] = tail
+
+            body = self._translate_html(
+                content,
+                target,
+                source=source,
+                glossary=glossary,
+                context=context,
+                signal=signal,
+            )
+            translated = body.html
+            terms = body.new_terms
+            engine = body.engine
+
+            title_result = self._translate_texts(
+                [chapter.title],
+                target,
+                source=source,
+                glossary={**glossary, **terms},
+                context="Web novel chapter title",
+                signal=signal,
+            )
+            title_terms = title_result.new_terms
+            title = title_result.translations[0] if title_result.translations else chapter.title
+            extra_meta = {"mode": "literal", "localized": False}
+            if engine:
+                extra_meta["engine"] = engine
+
+        with ctx.db.session() as sess:
+            if not translation:
+                translation = MergedChapterTranslation(
+                    novel_id=chapter.novel_id,
+                    merged_serial=chapter.serial,
+                    language=_code(target),
+                    chapter_title=title,
+                    content_hash=content_hash,
+                    extra=extra_meta,
+                )
+                sess.add(translation)
+            else:
+                extra = {**dict(translation.extra or {}), **extra_meta}
+                sess.exec(
+                    sq.update(MergedChapterTranslation)
+                    .where(sq.col(MergedChapterTranslation.id) == translation.id)
+                    .values(
+                        chapter_title=title,
+                        content_hash=content_hash,
+                        extra=extra,
+                    )
+                )
+            sess.commit()
+
+        ctx.files.save_text(translation.content_file, translated)
+        self._merge_glossary(chapter.novel_id, target, {**terms, **title_terms}, overwrite=False)
