@@ -27,7 +27,7 @@ class ParaphraseSettingsUpdateRequest(BaseModel):
     )
     system_prompt: Optional[str] = Field(default=None, description="Editorial system prompt")
     temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
-    max_chunk_chars: Optional[int] = Field(default=None, ge=1500, le=24000)
+    max_chunk_chars: Optional[int] = Field(default=None, ge=1500, le=48000)
 
 
 class SourceCookieUpdateRequest(BaseModel):
