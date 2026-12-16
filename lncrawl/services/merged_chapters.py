@@ -906,6 +906,7 @@ class MergedChapterService:
         language: Optional[LanguageCode] = None,
         version: Optional[str] = None,
         auto_fetch: bool = True,
+        apply_glossary: bool = True,
     ) -> ReadMergedChapterResponse:
         with ctx.db.session() as sess:
             chapter = sess.get(MergedChapter, merged_id)
@@ -967,12 +968,13 @@ class MergedChapterService:
 
         word_count = chapter.word_count
         if content:
-            content = ctx.novels.apply_glossary(
-                chapter.novel_id,
-                language,
-                content,
-                keep_tags=True,
-            )
+            if apply_glossary:
+                content = ctx.novels.apply_glossary(
+                    chapter.novel_id,
+                    language,
+                    content,
+                    keep_tags=True,
+                )
             word_count = PageSoup.create(content).word_count()
 
         paraphrase_job = ctx.jobs.get_chapter_paraphrase_job(user.id, merged_id, language)

@@ -31,6 +31,10 @@ def read_merged_chapter(
         default=None,
         description="Which version of the merged chapter to return ('original' or 'paraphrased')",
     ),
+    apply_glossary: bool = Query(
+        default=True,
+        description="Apply saved novel glossary replacements to the returned content",
+    ),
 ) -> ReadMergedChapterResponse:
     return ctx.merged_chapters.read(
         user,
@@ -38,6 +42,7 @@ def read_merged_chapter(
         language=language,
         version=version,
         auto_fetch=auto_fetch,
+        apply_glossary=apply_glossary,
     )
 
 
@@ -273,6 +278,10 @@ def read_chapter(
         default=None,
         description="Which version of the chapter to return ('original' or 'paraphrased')",
     ),
+    apply_glossary: bool = Query(
+        default=True,
+        description="Apply saved novel glossary replacements to the returned content",
+    ),
 ) -> ReadChapterResponse:
     ctx.activity.record(user.id, ActivityType.CHAPTER, chapter_id)
     if language:
@@ -283,6 +292,7 @@ def read_chapter(
         language=language,
         auto_fetch=auto_fetch,
         version=version,
+        apply_glossary=apply_glossary,
     )
 
 

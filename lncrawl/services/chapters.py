@@ -302,6 +302,7 @@ class ChapterService:
         auto_fetch: Optional[bool] = None,
         language: Optional[LanguageCode] = None,
         version: Optional[str] = None,
+        apply_glossary: bool = True,
     ) -> ReadChapterResponse:
         if auto_fetch is None:
             auto_fetch = ctx.tier.auto_fetch_enabled(user)
@@ -371,12 +372,13 @@ class ChapterService:
 
         word_count: Optional[int] = None
         if content:
-            content = ctx.novels.apply_glossary(
-                chapter.novel_id,
-                language,
-                content,
-                keep_tags=True,
-            )
+            if apply_glossary:
+                content = ctx.novels.apply_glossary(
+                    chapter.novel_id,
+                    language,
+                    content,
+                    keep_tags=True,
+                )
             word_count = PageSoup.create(content).word_count()
 
         novel = ctx.novels.get(chapter.novel_id, language)
