@@ -860,24 +860,42 @@ class MergedChapterService:
                     .limit(limit)
                 ).all()
             )
-            if language and items:
-                lang = language.value if isinstance(language, LanguageCode) else str(language)
+            if items:
+                lang = (
+                    (language.value if isinstance(language, LanguageCode) else str(language))
+                    if language
+                    else None
+                )
                 serials = [item.serial for item in items]
-                translations = sess.exec(
-                    sq.select(MergedChapterTranslation).where(
-                        MergedChapterTranslation.novel_id == novel_id,
-                        MergedChapterTranslation.language == lang,
-                        sq.col(MergedChapterTranslation.merged_serial).in_(serials),
-                    )
-                ).all()
+                t_stmt = sq.select(MergedChapterTranslation).where(
+                    MergedChapterTranslation.novel_id == novel_id,
+                    sq.col(MergedChapterTranslation.merged_serial).in_(serials),
+                )
+                if lang:
+                    t_stmt = t_stmt.where(MergedChapterTranslation.language == lang)
+                translations = sess.exec(t_stmt).all()
                 from .paraphraser import strip_plain_html
 
-                title_map = {
-                    t.merged_serial: strip_plain_html(t.chapter_title or "")
-                    for t in translations
-                }
+                langs_by_serial: Dict[int, List[str]] = {}
+                title_map: Dict[int, str] = {}
+                for t in translations:
+                    if not t.is_available:
+                        continue
+                    langs_by_serial.setdefault(t.merged_serial, []).append(t.language)
+                    if lang and t.language == lang and t.chapter_title:
+                        title_map[t.merged_serial] = strip_plain_html(t.chapter_title)
+
                 for item in items:
-                    item.title = title_map.get(item.serial) or item.title
+                    item_langs = sorted(set(langs_by_serial.get(item.serial, [])))
+                    item.__dict__["_translated_languages"] = item_langs
+                    item.__dict__["_has_translated_paraphrased"] = any(
+                        ctx.files.exists(
+                            MergedChapter.paraphrased_path(novel_id, item.serial, l)
+                        )
+                        for l in item_langs
+                    )
+                    if lang and item.serial in title_map:
+                        item.title = title_map[item.serial] or item.title
         return Paginated(total=total, offset=offset, limit=limit, items=items)
 
     def read(

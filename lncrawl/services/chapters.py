@@ -229,26 +229,44 @@ class ChapterService:
 
     @staticmethod
     def _put_translations(items: List[Chapter], language: Optional[LanguageCode]) -> None:
-        if language and items:
-            lang = language.value if isinstance(language, LanguageCode) else str(language)
-            novel_id = items[0].novel_id
-            serials = [item.serial for item in items]
-            with ctx.db.session() as sess:
-                translations = sess.exec(
-                    sq.select(ChapterTranslation).where(
-                        ChapterTranslation.novel_id == novel_id,
-                        ChapterTranslation.language == lang,
-                        sq.col(ChapterTranslation.chapter_serial).in_(serials),
-                    )
-                ).all()
-                from .paraphraser import strip_plain_html
+        if not items:
+            return
+        novel_id = items[0].novel_id
+        serials = [item.serial for item in items]
+        lang = (
+            (language.value if isinstance(language, LanguageCode) else str(language))
+            if language
+            else None
+        )
+        with ctx.db.session() as sess:
+            stmt = sq.select(ChapterTranslation).where(
+                ChapterTranslation.novel_id == novel_id,
+                sq.col(ChapterTranslation.chapter_serial).in_(serials),
+            )
+            if lang:
+                stmt = stmt.where(ChapterTranslation.language == lang)
+            translations = sess.exec(stmt).all()
 
-                serial_title_map = {
-                    t.chapter_serial: strip_plain_html(t.chapter_title or "")
-                    for t in translations
-                }
-            for item in items:
-                item.title = serial_title_map.get(item.serial) or item.title
+        from .paraphraser import strip_plain_html
+
+        langs_by_serial: Dict[int, List[str]] = {}
+        title_by_serial: Dict[int, str] = {}
+        for t in translations:
+            if not t.is_available:
+                continue
+            langs_by_serial.setdefault(t.chapter_serial, []).append(t.language)
+            if lang and t.language == lang and t.chapter_title:
+                title_by_serial[t.chapter_serial] = strip_plain_html(t.chapter_title)
+
+        for item in items:
+            item_langs = sorted(set(langs_by_serial.get(item.serial, [])))
+            item.__dict__["_translated_languages"] = item_langs
+            item.__dict__["_has_translated_paraphrased"] = any(
+                ctx.files.exists(Chapter.paraphrased_path(novel_id, item.serial, l))
+                for l in item_langs
+            )
+            if lang and item.serial in title_by_serial:
+                item.title = title_by_serial[item.serial] or item.title
 
     def get_chapter_translation(self, chapter: Chapter, language: LanguageCode):
         lang = language.value if isinstance(language, LanguageCode) else str(language)

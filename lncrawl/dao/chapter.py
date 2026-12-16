@@ -64,6 +64,18 @@ class Chapter(BaseTable, table=True):
         """Paraphrased content file is available"""
         return ctx.files.exists(Chapter.paraphrased_path(self.novel_id, self.serial))
 
+    @computed_field  # type: ignore[misc]
+    @property
+    def translated_languages(self) -> List[str]:
+        """Languages with an available translation for this chapter"""
+        return list(self.__dict__.get("_translated_languages") or [])
+
+    @computed_field  # type: ignore[misc]
+    @property
+    def has_translated_paraphrased(self) -> bool:
+        """Whether a translated+paraphrased (transphrased) version is available"""
+        return bool(self.__dict__.get("_has_translated_paraphrased", False))
+
 
 class ChapterTranslation(BaseTable, table=True):
     __tablename__ = "chapter_translations"  # type: ignore
@@ -153,6 +165,18 @@ class MergedChapter(BaseTable, table=True):
     def has_paraphrased(self) -> bool:
         """Paraphrased merged content file is available"""
         return ctx.files.exists(MergedChapter.paraphrased_path(self.novel_id, self.serial))
+
+    @computed_field  # type: ignore[misc]
+    @property
+    def translated_languages(self) -> List[str]:
+        """Languages with an available translation for this merged chapter"""
+        return list(self.__dict__.get("_translated_languages") or [])
+
+    @computed_field  # type: ignore[misc]
+    @property
+    def has_translated_paraphrased(self) -> bool:
+        """Whether a translated+paraphrased (transphrased) version is available"""
+        return bool(self.__dict__.get("_has_translated_paraphrased", False))
 
 
 class MergedChapterTranslation(BaseTable, table=True):
